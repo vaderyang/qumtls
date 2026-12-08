@@ -9,8 +9,8 @@ fn configs() -> (Arc<ClientConfig>, Arc<ServerConfig>) {
     static CONFIGS: OnceLock<(Arc<ClientConfig>, Arc<ServerConfig>)> = OnceLock::new();
     CONFIGS
         .get_or_init(|| {
-            let dir = std::env::temp_dir()
-                .join(format!("qum-rustls-record-tests-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("qumtls-record-tests-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let output = Command::new("openssl")
                 .current_dir(&dir)

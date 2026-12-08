@@ -1,8 +1,8 @@
-# qum_rustls
+# qumtls
 
-A TLS 1.3 library with a rustls-shaped API. Servers built with it complete real handshakes with browsers, curl, OpenSSL, and rustls. The wire format is IETF TLS 1.3 (RFC 8446 / RFC 9846): record types, handshake messages, cipher suites, and the HKDF key schedule. X.509 certificates are ordinary WebPKI certificates.
+`qumtls` implements standard IETF TLS 1.3 (RFC 8446 / RFC 9846) with a rustls-shaped API and the X25519MLKEM768 hybrid key exchange group (RFC 10024, IANA `0x11EC`). The crate implements its own TLS engine independently of rustls and uses `qum` only for FIPS 203 ML-KEM-768.
 
-This is not QUMTLS, and it is not a wrapper around rustls. `qum` is used only as a FIPS 203 ML-KEM-768 implementation. The X25519MLKEM768 hybrid (RFC 10024, IANA `0x11EC`) and the TLS key schedule are implemented in this crate. X-Wing is not used.
+The standard TLS 1.3 record format, handshake messages, cipher suites, and HKDF key schedule let servers interoperate with browsers, curl, OpenSSL, and rustls. Server authentication uses WebPKI X.509 certificates. For the hybrid group, the crate feeds the concatenated ML-KEM-768 and X25519 shared secrets directly into the TLS 1.3 key schedule.
 
 `MIGRATION.md` lists the API differences from rustls. The implementation has no formal verification. The crate is `publish = false`.
 
@@ -13,7 +13,7 @@ Create a local CA and a localhost certificate:
 ```bash
 openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 30 \
   -keyout ca.key -out ca.pem \
-  -subj "/CN=qum-rustls-local-ca" \
+  -subj "/CN=qumtls-local-ca" \
   -addext "basicConstraints=critical,CA:TRUE" \
   -addext "keyUsage=critical,keyCertSign,cRLSign"
 

@@ -178,7 +178,7 @@ pub(crate) fn signer_matches_cert(
     cert: &CertificateDer<'static>,
 ) -> Result<()> {
     let scheme = signer.schemes()[0];
-    let message = b"qum_rustls certificate key consistency check";
+    let message = b"qumtls certificate key consistency check";
     let signature = signer.sign(scheme, message)?;
     verify_cert_signature(cert, scheme, message, &signature)
         .map_err(|_| Error::General("private key does not match the end-entity certificate".into()))

@@ -1,6 +1,6 @@
 # Security
 
-`qum_rustls` implements TLS 1.3 and has no formal verification.
+`qumtls` implements TLS 1.3 and has no formal verification.
 
 ## What the handshake is for
 
@@ -18,7 +18,7 @@ The adversary considered here can read, insert, drop, replay, and modify network
 - HelloRetryRequest is not implemented. A client must send a key share this server supports.
 - KeyUpdate is rejected. The connection fails at the per-key AES-GCM record limit of `2^24`.
 - Record padding is accepted. Outgoing records are not padded for traffic analysis.
-- `QUM_RUSTLS_TRACE=1` prints handshake progress to stderr. It does not print traffic keys.
+- `QUMTLS_TRACE=1` prints handshake progress to stderr. It does not print traffic keys.
 
 ## Reporting
 

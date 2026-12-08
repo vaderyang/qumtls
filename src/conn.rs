@@ -1476,8 +1476,8 @@ fn server_random() -> Result<[u8; 32]> {
 
 fn trace(args: std::fmt::Arguments<'_>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("QUM_RUSTLS_TRACE").is_some()) {
-        eprintln!("qum_rustls: {args}");
+    if *ON.get_or_init(|| std::env::var_os("QUMTLS_TRACE").is_some()) {
+        eprintln!("qumtls: {args}");
     }
 }
 

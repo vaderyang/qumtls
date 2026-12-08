@@ -8,9 +8,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use qum_rustls::pki_types::pem::PemObject;
-use qum_rustls::pki_types::{CertificateDer, ServerName};
-use qum_rustls::{ClientConfig, ClientConnection, RootCertStore, Stream};
+use qumtls::pki_types::pem::PemObject;
+use qumtls::pki_types::{CertificateDer, ServerName};
+use qumtls::{ClientConfig, ClientConnection, RootCertStore, Stream};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);

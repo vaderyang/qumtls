@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use qum_rustls::pki_types::pem::PemObject;
-use qum_rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use qum_rustls::{
+use qumtls::pki_types::pem::PemObject;
+use qumtls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use qumtls::{
     ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConfig, ServerConnection,
     Stream, StreamOwned, SupportedCipherSuite,
 };
@@ -41,10 +41,8 @@ fn identity(kind: &str) -> Identity {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "qum_rustls-interop-{}-{kind}-{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("qumtls-interop-{}-{kind}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let ca_key = dir.join("ca.key");
@@ -79,7 +77,7 @@ fn identity(kind: &str) -> Identity {
         "-out",
         ca_crt.to_str().unwrap(),
         "-subj",
-        "/CN=qum-rustls-test-ca",
+        "/CN=qumtls-test-ca",
         "-addext",
         "basicConstraints=critical,CA:TRUE",
         "-addext",
@@ -177,7 +175,7 @@ fn serve(
                 Err(err) => panic!("server read failed: {err}"),
             }
         }
-        let body = b"hello from qum_rustls\n";
+        let body = b"hello from qumtls\n";
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -185,7 +183,7 @@ fn serve(
         tls.write_all(header.as_bytes()).unwrap();
         tls.write_all(body).unwrap();
         tls.flush().unwrap();
-        let qum_rustls::StreamOwned { mut conn, mut sock } = tls;
+        let qumtls::StreamOwned { mut conn, mut sock } = tls;
         conn.send_close_notify();
         while conn.wants_write() {
             conn.write_tls(&mut sock).ok();
@@ -258,7 +256,7 @@ fn openssl_client(
     let _ = child.wait();
     let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap()).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap()).into_owned();
-    if !stdout.contains("hello from qum_rustls") || !stderr.contains("TLSv1.3") {
+    if !stdout.contains("hello from qumtls") || !stderr.contains("TLSv1.3") {
         panic!("openssl s_client failed\nstdout:\n{stdout}\nstderr:\n{stderr}");
     }
     (stdout, stderr)
@@ -305,7 +303,7 @@ fn openssl_curl_and_rustls_clients() {
     let body = String::from_utf8_lossy(&curl.stdout);
     let curl_err = String::from_utf8_lossy(&curl.stderr);
     assert!(
-        curl.status.success() && body.contains("hello from qum_rustls"),
+        curl.status.success() && body.contains("hello from qumtls"),
         "curl failed: {body} {curl_err}"
     );
     let report = handle.join().unwrap();
@@ -337,7 +335,8 @@ fn openssl_curl_and_rustls_clients() {
         .unwrap();
     let mut resp = Vec::new();
     tls.read_to_end(&mut resp).unwrap();
-    assert!(resp.windows(22).any(|w| w == b"hello from qum_rustls\n"));
+    let expected = b"hello from qumtls\n";
+    assert!(resp.windows(expected.len()).any(|w| w == expected));
     assert_eq!(conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
     assert_eq!(
         conn.protocol_version(),
@@ -455,7 +454,7 @@ fn our_client_against_openssl_server() {
     );
     assert_eq!(
         conn.protocol_version(),
-        Some(qum_rustls::ProtocolVersion::TLSv1_3)
+        Some(qumtls::ProtocolVersion::TLSv1_3)
     );
     assert_eq!(conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
     drop(sock);

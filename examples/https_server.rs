@@ -12,9 +12,9 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 
-use qum_rustls::pki_types::pem::PemObject;
-use qum_rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use qum_rustls::{ServerConfig, ServerConnection, StreamOwned};
+use qumtls::pki_types::pem::PemObject;
+use qumtls::pki_types::{CertificateDer, PrivateKeyDer};
+use qumtls::{ServerConfig, ServerConnection, StreamOwned};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -68,7 +68,7 @@ fn serve(
     }
     let path = request_path(&request);
     let body = format!(
-        "hello from qum_rustls\npath: {path}\nsni: {}\nalpn: {}\nsuite: {}\ngroup: {}\n",
+        "hello from qumtls\npath: {path}\nsni: {}\nalpn: {}\nsuite: {}\ngroup: {}\n",
         tls.conn.server_name().unwrap_or("-"),
         tls.conn
             .alpn_protocol()
@@ -90,7 +90,7 @@ fn serve(
     tls.write_all(header.as_bytes())?;
     tls.write_all(body.as_bytes())?;
     tls.flush()?;
-    let qum_rustls::StreamOwned { mut conn, mut sock } = tls;
+    let qumtls::StreamOwned { mut conn, mut sock } = tls;
     conn.send_close_notify();
     while conn.wants_write() {
         let _ = conn.write_tls(&mut sock);

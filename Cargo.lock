@@ -69,7 +69,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qum_rustls"
+name = "qumtls"
 version = "0.1.0"
 dependencies = [
  "qum",

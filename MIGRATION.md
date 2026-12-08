@@ -1,6 +1,13 @@
 # Migrating from rustls
 
-`qum_rustls` follows the rustls 0.23 server and client shape closely enough for a typical TLS terminator to switch crates. It is not source-compatible with every rustls API. This page is the list.
+`qumtls` follows the rustls 0.23 server and client API closely enough for a typical TLS terminator to switch crates. The API differences are listed below.
+
+For a local checkout in `../qumtls`, add this dependency to your project's `Cargo.toml`.
+
+```toml
+[dependencies]
+qumtls = { path = "../qumtls" }
+```
 
 ## A server
 
@@ -15,18 +22,18 @@ let config = rustls::ServerConfig::builder()
 This crate:
 
 ```rust
-let config = qum_rustls::ServerConfig::builder()
+let config = qumtls::ServerConfig::builder()
     .with_no_client_auth()
     .with_single_cert(certs, key)?;
 ```
 
-`CertificateDer`, `PrivateKeyDer`, and `ServerName` are the `rustls_pki_types` types, re-exported at `qum_rustls::pki_types`. PEM loading is `CertificateDer::pem_file_iter` and `PrivateKeyDer::from_pem_file`.
+`CertificateDer`, `PrivateKeyDer`, and `ServerName` are the `rustls_pki_types` types, re-exported at `qumtls::pki_types`. PEM loading is `CertificateDer::pem_file_iter` and `PrivateKeyDer::from_pem_file`.
 
 After the builder:
 
 ```rust
 config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-let mut conn = qum_rustls::ServerConnection::new(Arc::new(config))?;
+let mut conn = qumtls::ServerConnection::new(Arc::new(config))?;
 conn.read_tls(&mut sock)?;
 conn.process_new_packets()?;
 conn.write_tls(&mut sock)?;
@@ -37,16 +44,16 @@ conn.write_tls(&mut sock)?;
 ## A client
 
 ```rust
-let mut roots = qum_rustls::RootCertStore::empty();
+let mut roots = qumtls::RootCertStore::empty();
 roots.add(ca_der)?;
-let config = qum_rustls::ClientConfig::builder()
+let config = qumtls::ClientConfig::builder()
     .with_root_certificates(roots)
     .with_no_client_auth();
-let name = qum_rustls::ServerName::try_from("example.com")?.to_owned();
-let mut conn = qum_rustls::ClientConnection::new(Arc::new(config), name)?;
+let name = qumtls::ServerName::try_from("example.com")?.to_owned();
+let mut conn = qumtls::ClientConnection::new(Arc::new(config), name)?;
 ```
 
-`RootCertStore::add` returns `qum_rustls::Error`, not `webpki::Error`. Mozilla roots are not bundled. Add `webpki-roots` in the application and extend `roots.roots`, or call `roots.extend(...)`.
+`RootCertStore::add` returns `qumtls::Error`, not `webpki::Error`. Mozilla roots are not bundled. Add `webpki-roots` in the application and extend `roots.roots`, or call `roots.extend(...)`.
 
 ## Differences that need a code change
 
@@ -65,7 +72,7 @@ let mut conn = qum_rustls::ClientConnection::new(Arc::new(config), name)?;
 | `refresh_traffic_keys` | A peer `KeyUpdate` is fatal. AES-GCM connections fail when another record would exceed `2^24` records under a directional key. |
 | `Acceptor`, `unbuffered`, QUIC, ECH | Not implemented. |
 | `Error` variants | `#[non_exhaustive]` and smaller. Do not match rustls variants exhaustively. |
-| `log` crate | Set `QUM_RUSTLS_TRACE=1` for stderr progress. |
+| `log` crate | Set `QUMTLS_TRACE=1` for stderr progress. |
 
 `ClientConfig::cipher_suites` is the offer order. This crate offers AES-128-GCM first by default. The rustls 0.23 ring provider offers AES-256-GCM first. `ServerConfig::ignore_client_order` defaults to `false`, so the peer's offer order controls selection. When set to `true`, the server uses its configured order.
 

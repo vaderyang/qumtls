@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Rename the crate from `qum_rustls` to `qumtls`. Use `qumtls::` for imports and `QUMTLS_TRACE` to enable handshake tracing.
 - Require authenticated closure after the handshake and preserve separate read and write closure. Reject records that cross handshake protection levels, violate size limits, or interleave a partial handshake message.
 - Match rustls 0.23 reader EOF and backpressure semantics and preserve accepted write counts across transport errors. Flush handshake flights and drive reads on established connections.
 - Require successful Finished verification before exporting key material, expose peer certificates after CertificateVerify, and release spent traffic secrets. Enforce a `2^24`-record cap for AES-GCM traffic keys and reject empty exporter labels.
@@ -11,7 +12,7 @@
 
 ## 0.1.0
 
-First implementation of `qum_rustls`.
+Initial release.
 
 - TLS 1.3 client and server with a rustls-shaped configuration and I/O API.
 - Cipher suites `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`.

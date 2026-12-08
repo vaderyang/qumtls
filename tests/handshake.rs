@@ -2,9 +2,9 @@ use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::Arc;
 
-use qum_rustls::pki_types::pem::PemObject;
-use qum_rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use qum_rustls::{
+use qumtls::pki_types::pem::PemObject;
+use qumtls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use qumtls::{
     ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConfig, ServerConnection,
     SupportedCipherSuite,
 };
@@ -33,7 +33,7 @@ fn identity(alg: &str) -> Identity {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("qum_rustls-hs-{}-{alg}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("qumtls-hs-{}-{alg}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ca_key = dir.join("ca.key");
     let ca_crt = dir.join("ca.crt");
@@ -61,7 +61,7 @@ fn identity(alg: &str) -> Identity {
             "-days",
             "30",
             "-subj",
-            "/CN=qum-rustls-test-ca",
+            "/CN=qumtls-test-ca",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
             "-addext",
@@ -102,7 +102,7 @@ fn identity(alg: &str) -> Identity {
             "-days",
             "30",
             "-subj",
-            "/CN=qum-rustls-test-ca",
+            "/CN=qumtls-test-ca",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
             "-addext",
@@ -196,7 +196,7 @@ fn pair(
     (client, server)
 }
 
-fn push(dst: &mut impl Io, bytes: &[u8], bytewise: bool) -> Result<(), qum_rustls::Error> {
+fn push(dst: &mut impl Io, bytes: &[u8], bytewise: bool) -> Result<(), qumtls::Error> {
     if bytewise {
         for chunk in bytes.chunks(1) {
             let mut input = chunk;
@@ -217,14 +217,14 @@ fn push(dst: &mut impl Io, bytes: &[u8], bytewise: bool) -> Result<(), qum_rustl
 
 trait Io {
     fn read_tls(&mut self, rd: &mut dyn Read) -> std::io::Result<usize>;
-    fn process_new_packets(&mut self) -> Result<qum_rustls::IoState, qum_rustls::Error>;
+    fn process_new_packets(&mut self) -> Result<qumtls::IoState, qumtls::Error>;
 }
 
 impl Io for ClientConnection {
     fn read_tls(&mut self, rd: &mut dyn Read) -> std::io::Result<usize> {
         ClientConnection::read_tls(self, rd)
     }
-    fn process_new_packets(&mut self) -> Result<qum_rustls::IoState, qum_rustls::Error> {
+    fn process_new_packets(&mut self) -> Result<qumtls::IoState, qumtls::Error> {
         ClientConnection::process_new_packets(self)
     }
 }
@@ -233,7 +233,7 @@ impl Io for ServerConnection {
     fn read_tls(&mut self, rd: &mut dyn Read) -> std::io::Result<usize> {
         ServerConnection::read_tls(self, rd)
     }
-    fn process_new_packets(&mut self) -> Result<qum_rustls::IoState, qum_rustls::Error> {
+    fn process_new_packets(&mut self) -> Result<qumtls::IoState, qumtls::Error> {
         ServerConnection::process_new_packets(self)
     }
 }
@@ -281,11 +281,11 @@ fn memory_default_hybrid_and_alpn() {
     drive(&mut client, &mut server, false);
     assert_eq!(
         client.protocol_version(),
-        Some(qum_rustls::ProtocolVersion::TLSv1_3)
+        Some(qumtls::ProtocolVersion::TLSv1_3)
     );
     assert_eq!(
         server.protocol_version(),
-        Some(qum_rustls::ProtocolVersion::TLSv1_3)
+        Some(qumtls::ProtocolVersion::TLSv1_3)
     );
     assert_eq!(
         client.negotiated_key_exchange_group(),
@@ -417,7 +417,7 @@ fn verify_external_chain(
     id: &Identity,
     root: CertificateDer<'static>,
     chain: Vec<CertificateDer<'static>>,
-) -> Result<(), qum_rustls::Error> {
+) -> Result<(), qumtls::Error> {
     // The reference server can offer a signing key whose certificate lacks digitalSignature.
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -446,10 +446,7 @@ fn verify_external_chain(
         server.write_tls(&mut flight).unwrap();
     }
     push(&mut client, &flight, false)?;
-    assert_eq!(
-        client.handshake_kind(),
-        Some(qum_rustls::HandshakeKind::Full)
-    );
+    assert_eq!(client.handshake_kind(), Some(qumtls::HandshakeKind::Full));
     let mut finished = Vec::new();
     while client.wants_write() {
         client.write_tls(&mut finished).unwrap();
@@ -482,11 +479,11 @@ fn signing_leaf_key_usage_is_checked_locally_and_on_the_wire() {
         .with_no_client_auth()
         .with_single_cert(vec![unsuitable.clone()], id.key.clone_key());
     assert!(
-        matches!(result, Err(qum_rustls::Error::InvalidCertificate(qum_rustls::CertificateError::Other(msg))) if msg.contains("digitalSignature"))
+        matches!(result, Err(qumtls::Error::InvalidCertificate(qumtls::CertificateError::Other(msg))) if msg.contains("digitalSignature"))
     );
     let result = verify_external_chain(&id, root.clone(), vec![unsuitable]);
     assert!(
-        matches!(result, Err(qum_rustls::Error::InvalidCertificate(qum_rustls::CertificateError::Other(msg))) if msg.contains("digitalSignature"))
+        matches!(result, Err(qumtls::Error::InvalidCertificate(qumtls::CertificateError::Other(msg))) if msg.contains("digitalSignature"))
     );
 
     let unrestricted = issue_cert(
@@ -551,7 +548,7 @@ fn key_cert_sign_is_required_only_for_intermediates_on_a_verified_path() {
     let root = CertificateDer::from_pem_slice(&id.ca).unwrap();
     assert!(matches!(
         verify_external_chain(&id, root.clone(), vec![leaf.clone(), restricted.clone()]),
-        Err(qum_rustls::Error::InvalidCertificate(_))
+        Err(qumtls::Error::InvalidCertificate(_))
     ));
     verify_external_chain(&id, root, vec![leaf.clone(), restricted.clone(), permitted]).unwrap();
     verify_external_chain(&id, restricted, vec![leaf]).unwrap();
@@ -595,11 +592,11 @@ fn p384_sec1_uses_the_matching_leaf_when_parameters_are_omitted() {
         };
         parameterless.extend_from_slice(&body[..scalar_end]);
         parameterless.extend_from_slice(public);
-        id.key = qum_rustls::pki_types::PrivateSec1KeyDer::from(parameterless).into();
+        id.key = qumtls::pki_types::PrivateSec1KeyDer::from(parameterless).into();
         let (mut client, mut server) = pair(&id, None, None, "localhost");
         drive(&mut client, &mut server, false);
     }
-    id.key = qum_rustls::pki_types::PrivateSec1KeyDer::from(full).into();
+    id.key = qumtls::pki_types::PrivateSec1KeyDer::from(full).into();
     let (mut client, mut server) = pair(&id, None, None, "localhost");
     drive(&mut client, &mut server, false);
     std::fs::remove_dir_all(&id.dir).unwrap();

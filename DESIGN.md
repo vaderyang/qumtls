@@ -1,8 +1,8 @@
 # Design
 
-`qum_rustls` is a TLS 1.3 library with a rustls-shaped API. Browsers, curl, and other ordinary HTTP clients complete a normal TLS 1.3 handshake with a server built on it. The bytes on the wire are IETF TLS, not a private protocol that merely resembles TLS.
+`qumtls` is a TLS 1.3 library with a rustls-shaped API. Browsers, curl, and other ordinary HTTP clients complete a standard IETF TLS 1.3 handshake with a server built on it.
 
-This crate does not wrap or re-export rustls as the handshake engine. `ring` provides X25519, NIST ECDH, AES-GCM, ChaCha20-Poly1305, HKDF, HMAC, and signatures. `rustls-webpki` verifies X.509 paths. `qum` 0.9.0 is used only for raw FIPS 203 ML-KEM-768 (`qum::mlkem`). The hybrid combiner and the TLS key schedule are implemented here. QUM X-Wing, HMAC-SHA3-512, and QUMTLS certificates are not on this path.
+The crate implements its own TLS handshake engine independently of rustls. `ring` provides X25519, NIST ECDH, AES-GCM, ChaCha20-Poly1305, HKDF, HMAC, and signatures. `rustls-webpki` verifies X.509 paths. `qum` 0.9.0 provides only the raw FIPS 203 ML-KEM-768 primitives (`qum::mlkem`). The crate implements the hybrid combiner and the TLS key schedule directly.
 
 The TLS 1.3 wire version and HKDF labels follow RFC 8446 and RFC 9846. RFC 10024 specifies the hybrid key agreement. IANA group `X25519MLKEM768` is 4588 (`0x11EC`).
 
@@ -119,7 +119,7 @@ RFC 10024 section 4, not X-Wing:
 - Server share: ML-KEM-768 ciphertext (1088) || X25519 public key (32).
 - Shared secret: ML-KEM-768 shared secret (32) || X25519 shared secret (32).
 
-That 64-byte concatenation is the `(EC)DHE` input to the normal TLS 1.3 handshake secret. There is no SHAKE or SHA3 combiner and no `qumtls1 ` label.
+The standard TLS 1.3 key schedule passes the 64-byte concatenation directly to `HKDF-Extract` as the `(EC)DHE` input for the handshake secret. `HKDF-Expand-Label` uses the standard `tls13 ` prefix.
 
 `qum::mlkem::encaps` performs the FIPS 203 section 7.2 encapsulation-key check and returns `InvalidKey` for a non-canonical key. The server turns that into `illegal_parameter`. Decapsulation failure of our own key is `internal_error`. An all-zero X25519 shared secret is rejected. The obsolete `X25519Kyber768Draft00` code point (`0x6399`) is not recognized.
 
@@ -180,7 +180,7 @@ Deliberate gaps, not present in v0.1:
 - `early_data`, `is_early_data_accepted`, session caches, ticketers, and resumption
 - `refresh_traffic_keys` (calling the missing method is not possible; `KeyUpdate` on the wire is fatal)
 - `ClientConnection::new_with_alpn` (set `ClientConfig::alpn_protocols` instead)
-- `log` integration (`QUM_RUSTLS_TRACE=1` prints coarse progress to stderr)
+- `log` integration (`QUMTLS_TRACE=1` prints coarse progress to stderr)
 - FIPS mode claims
 
 Clients offer cipher suites in `ClientConfig::cipher_suites` order. The default here is AES-128-GCM, AES-256-GCM, then ChaCha20-Poly1305. The rustls 0.23 ring provider offers AES-256-GCM first. Servers follow the peer's order by default. Setting `ServerConfig::ignore_client_order` uses the server's configured cipher suite and group order.
