@@ -8,10 +8,12 @@ use ring::signature::{self, EcdsaKeyPair, RsaKeyPair};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::codec::Rd;
+use crate::der;
 use crate::error::{Error, Result};
 use crate::msgs::{
-    CipherSuite, NamedGroup, SIG_ECDSA_P256_SHA256, SIG_ECDSA_P384_SHA384, SIG_RSA_PSS_SHA256,
-    SIG_RSA_PSS_SHA384, SIG_RSA_PSS_SHA512,
+    CipherSuite, NamedGroup, CONTENT_APP, RECORD_HEADER_LEN, SIG_ECDSA_P256_SHA256,
+    SIG_ECDSA_P384_SHA384, SIG_RSA_PSS_SHA256, SIG_RSA_PSS_SHA384, SIG_RSA_PSS_SHA512,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,14 +110,12 @@ pub(crate) fn default_suites() -> Vec<SupportedCipherSuite> {
     ]
 }
 
-pub(crate) fn default_groups() -> Vec<NamedGroup> {
-    vec![
-        NamedGroup::X25519MLKEM768,
-        NamedGroup::X25519,
-        NamedGroup::SECP256R1,
-        NamedGroup::SECP384R1,
-    ]
-}
+pub(crate) const DEFAULT_GROUPS: [NamedGroup; 4] = [
+    NamedGroup::X25519MLKEM768,
+    NamedGroup::X25519,
+    NamedGroup::SECP256R1,
+    NamedGroup::SECP384R1,
+];
 
 struct OkmLen(usize);
 impl hkdf::KeyType for OkmLen {
@@ -124,38 +124,45 @@ impl hkdf::KeyType for OkmLen {
     }
 }
 
-pub(crate) fn hkdf_expand_label(
+fn hkdf_expand_label(
     alg: HashAlg,
     secret: &[u8],
     label: &[u8],
     context: &[u8],
     out_len: usize,
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let prk = hkdf::Prk::new_less_safe(alg.hkdf(), secret);
     expand_prk(&prk, label, context, out_len)
 }
 
-fn expand_prk(prk: &hkdf::Prk, label: &[u8], context: &[u8], out_len: usize) -> Result<Vec<u8>> {
+fn expand_prk(
+    prk: &hkdf::Prk,
+    label: &[u8],
+    context: &[u8],
+    out_len: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
     if out_len > u16::MAX as usize {
         return Err(Error::General("HKDF length too large".into()));
     }
-    let mut full_label = Vec::with_capacity(6 + label.len());
-    full_label.extend_from_slice(b"tls13 ");
-    full_label.extend_from_slice(label);
-    if full_label.len() > 255 || context.len() > 255 {
-        return Err(Error::General("HKDF label too long".into()));
+    const PREFIX: &[u8] = b"tls13 ";
+    if label.is_empty() || label.len() > 255 - PREFIX.len() || context.len() > 255 {
+        return Err(Error::General(
+            "invalid HKDF label or context length".into(),
+        ));
     }
-    let mut info = Vec::with_capacity(2 + 1 + full_label.len() + 1 + context.len());
+    let label_len = PREFIX.len() + label.len();
+    let mut info = Vec::with_capacity(2 + 1 + label_len + 1 + context.len());
     info.extend_from_slice(&(out_len as u16).to_be_bytes());
-    info.push(full_label.len() as u8);
-    info.extend_from_slice(&full_label);
+    info.push(label_len as u8);
+    info.extend_from_slice(PREFIX);
+    info.extend_from_slice(label);
     info.push(context.len() as u8);
     info.extend_from_slice(context);
     let info_parts = [info.as_slice()];
     let okm = prk
         .expand(&info_parts, OkmLen(out_len))
         .map_err(|_| Error::General("HKDF-Expand failed".into()))?;
-    let mut out = vec![0u8; out_len];
+    let mut out = Zeroizing::new(vec![0u8; out_len]);
     okm.fill(&mut out)
         .map_err(|_| Error::General("HKDF-Expand failed".into()))?;
     Ok(out)
@@ -166,7 +173,7 @@ fn derive_secret_prk(
     alg: HashAlg,
     label: &[u8],
     transcript_hash: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     expand_prk(prk, label, transcript_hash, alg.len())
 }
 
@@ -191,8 +198,8 @@ impl KeySchedule {
         Ok(Self {
             alg,
             master: Some(master),
-            client_hs: Zeroizing::new(client_hs),
-            server_hs: Zeroizing::new(server_hs),
+            client_hs,
+            server_hs,
         })
     }
 
@@ -207,9 +214,9 @@ impl KeySchedule {
         let server = derive_secret_prk(&master, self.alg, b"s ap traffic", transcript_hash)?;
         let exporter = derive_secret_prk(&master, self.alg, b"exp master", transcript_hash)?;
         Ok(AppSecrets {
-            client: Zeroizing::new(client),
-            server: Zeroizing::new(server),
-            exporter: Zeroizing::new(exporter),
+            client,
+            server,
+            exporter,
         })
     }
 
@@ -257,26 +264,35 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub(crate) struct TrafficKey {
     key: LessSafeKey,
-    iv: [u8; 12],
+    iv: Zeroizing<[u8; 12]>,
     seq: u64,
+    limit: u64,
 }
+
+const TAG_LEN: usize = 16;
 
 impl TrafficKey {
     pub(crate) fn from_secret(suite: SupportedCipherSuite, secret: &[u8]) -> Result<Self> {
         let key = hkdf_expand_label(suite.hash, secret, b"key", b"", suite.key_len)?;
         let iv = hkdf_expand_label(suite.hash, secret, b"iv", b"", 12)?;
         let unbound = UnboundKey::new(suite.aead, &key).map_err(|_| Error::EncryptError)?;
-        let mut iv_bytes = [0u8; 12];
+        let mut iv_bytes = Zeroizing::new([0u8; 12]);
         iv_bytes.copy_from_slice(&iv);
+        // RFC 8446 §5.5 gives a bound of about 2^24.5 full-size AES-GCM records.
+        let limit = match suite.suite() {
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => u64::MAX,
+            _ => 1 << 24,
+        };
         Ok(Self {
             key: LessSafeKey::new(unbound),
             iv: iv_bytes,
             seq: 0,
+            limit,
         })
     }
 
     fn nonce(&self) -> [u8; 12] {
-        let mut nonce = self.iv;
+        let mut nonce = *self.iv;
         let seq = self.seq.to_be_bytes();
         for i in 0..8 {
             nonce[4 + i] ^= seq[i];
@@ -284,8 +300,21 @@ impl TrafficKey {
         nonce
     }
 
+    pub(crate) fn check_records(&self, count: usize) -> Result<()> {
+        if count as u64 > self.limit.saturating_sub(self.seq) {
+            return Err(Error::RecordLimitReached);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leave_records(&mut self, remaining: u64) {
+        self.seq = self.limit - remaining;
+    }
+
     pub(crate) fn open(&mut self, header: &[u8], payload: &mut [u8]) -> Result<usize> {
-        if payload.len() < 16 {
+        self.check_records(1)?;
+        if payload.len() < TAG_LEN {
             return Err(Error::DecryptError);
         }
         let nonce = aead::Nonce::assume_unique_for_key(self.nonce());
@@ -294,28 +323,28 @@ impl TrafficKey {
             .open_in_place(nonce, aead::Aad::from(header), payload)
             .map_err(|_| Error::DecryptError)?;
         let len = plain.len();
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| Error::General("record sequence overflow".into()))?;
+        self.seq += 1;
         Ok(len)
     }
 
     pub(crate) fn seal(&mut self, content_type: u8, content: &[u8]) -> Result<Vec<u8>> {
-        let mut body = Vec::with_capacity(content.len() + 1 + 16);
+        let mut body = Vec::with_capacity(content.len() + 1 + TAG_LEN);
         body.extend_from_slice(content);
         body.push(content_type);
-        let ct_len = (body.len() + 16) as u16;
-        let header = [23, 0x03, 0x03, (ct_len >> 8) as u8, (ct_len & 0xff) as u8];
+        self.seal_inner(body)
+    }
+
+    pub(crate) fn seal_inner(&mut self, mut body: Vec<u8>) -> Result<Vec<u8>> {
+        self.check_records(1)?;
+        let len = u16::try_from(body.len() + TAG_LEN).map_err(|_| Error::EncryptError)?;
+        let [hi, lo] = len.to_be_bytes();
+        let header = [CONTENT_APP, 0x03, 0x03, hi, lo];
         let nonce = aead::Nonce::assume_unique_for_key(self.nonce());
         self.key
             .seal_in_place_append_tag(nonce, aead::Aad::from(&header), &mut body)
             .map_err(|_| Error::EncryptError)?;
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| Error::General("record sequence overflow".into()))?;
-        let mut record = Vec::with_capacity(5 + body.len());
+        self.seq += 1;
+        let mut record = Vec::with_capacity(RECORD_HEADER_LEN + body.len());
         record.extend_from_slice(&header);
         record.extend_from_slice(&body);
         Ok(record)
@@ -332,23 +361,6 @@ pub(crate) fn unpad(plain: &[u8]) -> Result<(&[u8], u8)> {
     }
     let content_type = plain[end - 1];
     Ok((&plain[..end - 1], content_type))
-}
-
-pub(crate) fn plaintext_records(content_type: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let chunks = if content.is_empty() {
-        vec![content]
-    } else {
-        content.chunks(16384).collect()
-    };
-    for chunk in chunks {
-        let len = chunk.len() as u16;
-        out.push(content_type);
-        out.extend_from_slice(&0x0303u16.to_be_bytes());
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(chunk);
-    }
-    out
 }
 
 pub(crate) fn fill_random(buf: &mut [u8]) -> Result<()> {
@@ -394,9 +406,9 @@ fn agree(
     secret: EphemeralPrivateKey,
     alg: &'static agreement::Algorithm,
     peer: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let peer_key = agreement::UnparsedPublicKey::new(alg, peer);
-    agreement::agree_ephemeral(secret, &peer_key, |shared| shared.to_vec())
+    agreement::agree_ephemeral(secret, &peer_key, |shared| Zeroizing::new(shared.to_vec()))
         .map_err(|_| Error::PeerMisbehaved("key agreement failed"))
 }
 
@@ -418,7 +430,7 @@ fn nist_respond(
         })
     })?;
     reject_zero(&shared)?;
-    Ok((public, Zeroizing::new(shared)))
+    Ok((public, shared))
 }
 
 fn nist_finish(
@@ -437,11 +449,15 @@ fn nist_finish(
     }
     let shared = agree(secret, alg, server_share)?;
     reject_zero(&shared)?;
-    Ok(Zeroizing::new(shared))
+    Ok(shared)
 }
 
 fn reject_zero(shared: &[u8]) -> Result<()> {
-    if shared.iter().all(|b| *b == 0) {
+    let zeros = [0; 48]; // P-384 is the largest supported classical shared secret.
+    if zeros
+        .get(..shared.len())
+        .is_some_and(|zeros| ct_eq(shared, zeros))
+    {
         return Err(Error::PeerMisbehaved("all-zero shared secret"));
     }
     Ok(())
@@ -490,7 +506,9 @@ pub(crate) fn offer_share(group: NamedGroup) -> Result<ClientShare> {
             })
         }
         NamedGroup::X25519MLKEM768 => {
-            let (ek, dk) = qum::mlkem::keygen().map_err(|_| Error::FailedToGetRandom)?;
+            let (ek, mut dk) = qum::mlkem::keygen().map_err(|_| Error::FailedToGetRandom)?;
+            let decapsulation_key = Zeroizing::new(dk.to_vec());
+            dk.zeroize();
             let (x_secret, x_public) = x25519_keypair()?;
             let mut public = Vec::with_capacity(qum::mlkem::EK_LEN + 32);
             public.extend_from_slice(&ek);
@@ -498,7 +516,7 @@ pub(crate) fn offer_share(group: NamedGroup) -> Result<ClientShare> {
             Ok(ClientShare {
                 group,
                 secret: KxSecret::Hybrid {
-                    dk: Zeroizing::new(dk.to_vec()),
+                    dk: decapsulation_key,
                     x25519: x_secret,
                 },
                 public,
@@ -524,7 +542,7 @@ pub(crate) fn respond(
             let (secret, public) = x25519_keypair()?;
             let shared = agree(secret, &agreement::X25519, client_share)?;
             reject_zero(&shared)?;
-            Ok((public, Zeroizing::new(shared)))
+            Ok((public, shared))
         }
         NamedGroup::SECP256R1 => nist_respond(&agreement::ECDH_P256, 65, client_share, "P-256"),
         NamedGroup::SECP384R1 => nist_respond(&agreement::ECDH_P384, 97, client_share, "P-384"),
@@ -545,17 +563,17 @@ fn hybrid_respond(client_share: &[u8]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> 
         qum::Error::Rng => Error::FailedToGetRandom,
         _ => Error::General("ML-KEM encapsulation failed".into()),
     })?;
+    let mut shared = Zeroizing::new(Vec::with_capacity(64));
+    shared.extend_from_slice(&mlkem_ss);
+    mlkem_ss.zeroize();
     let (x_secret, x_public) = x25519_keypair()?;
     let x_ss = agree(x_secret, &agreement::X25519, x_peer)?;
     reject_zero(&x_ss)?;
     let mut server_share = Vec::with_capacity(qum::mlkem::CT_LEN + 32);
     server_share.extend_from_slice(&ct);
     server_share.extend_from_slice(&x_public);
-    let mut shared = Vec::with_capacity(64);
-    shared.extend_from_slice(&mlkem_ss);
     shared.extend_from_slice(&x_ss);
-    mlkem_ss.zeroize();
-    Ok((server_share, Zeroizing::new(shared)))
+    Ok((server_share, shared))
 }
 
 pub(crate) fn finish_share(secret: KxSecret, server_share: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -566,7 +584,7 @@ pub(crate) fn finish_share(secret: KxSecret, server_share: &[u8]) -> Result<Zero
             }
             let shared = agree(sk, &agreement::X25519, server_share)?;
             reject_zero(&shared)?;
-            Ok(Zeroizing::new(shared))
+            Ok(shared)
         }
         KxSecret::P256(sk) => nist_finish(sk, &agreement::ECDH_P256, 65, server_share, "P-256"),
         KxSecret::P384(sk) => nist_finish(sk, &agreement::ECDH_P384, 97, server_share, "P-384"),
@@ -582,27 +600,25 @@ fn finish_hybrid(
     if server_share.len() != qum::mlkem::CT_LEN + 32 {
         return Err(Error::PeerMisbehaved("X25519MLKEM768 server share length"));
     }
-    if dk.len() != qum::mlkem::DK_LEN {
-        return Err(Error::General("ML-KEM decapsulation key length".into()));
-    }
-    let mut ct = [0u8; qum::mlkem::CT_LEN];
-    ct.copy_from_slice(&server_share[..qum::mlkem::CT_LEN]);
-    let mut dk_arr = [0u8; qum::mlkem::DK_LEN];
-    dk_arr.copy_from_slice(&dk);
-    let mut mlkem_ss = qum::mlkem::decaps(&dk_arr, &ct)
+    let ct = server_share[..qum::mlkem::CT_LEN].try_into().unwrap();
+    let dk_bytes = dk
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::General("ML-KEM decapsulation key length".into()))?;
+    let mut mlkem_ss = qum::mlkem::decaps(dk_bytes, ct)
         .map_err(|_| Error::General("ML-KEM decapsulation failed".into()))?;
-    dk_arr.zeroize();
+    drop(dk);
+    let mut shared = Zeroizing::new(Vec::with_capacity(64));
+    shared.extend_from_slice(&mlkem_ss);
+    mlkem_ss.zeroize();
     let x_ss = agree(
         x25519,
         &agreement::X25519,
         &server_share[qum::mlkem::CT_LEN..],
     )?;
     reject_zero(&x_ss)?;
-    let mut shared = Vec::with_capacity(64);
-    shared.extend_from_slice(&mlkem_ss);
     shared.extend_from_slice(&x_ss);
-    mlkem_ss.zeroize();
-    Ok(Zeroizing::new(shared))
+    Ok(shared)
 }
 
 pub(crate) enum SignerKind {
@@ -667,7 +683,10 @@ pub(crate) fn cert_verify_message(hash: HashAlg, transcript: &[u8], server: bool
     msg
 }
 
-pub(crate) fn load_signer(key: &rustls_pki_types::PrivateKeyDer<'_>) -> Result<SignerKind> {
+pub(crate) fn load_signer(
+    key: &rustls_pki_types::PrivateKeyDer<'_>,
+    leaf: &rustls_pki_types::CertificateDer<'_>,
+) -> Result<SignerKind> {
     match key {
         rustls_pki_types::PrivateKeyDer::Pkcs8(der) => load_pkcs8(der.secret_pkcs8_der()),
         rustls_pki_types::PrivateKeyDer::Pkcs1(der) => {
@@ -675,10 +694,7 @@ pub(crate) fn load_signer(key: &rustls_pki_types::PrivateKeyDer<'_>) -> Result<S
                 .map_err(|_| Error::General("invalid PKCS#1 RSA key".into()))?;
             Ok(SignerKind::Rsa(key))
         }
-        rustls_pki_types::PrivateKeyDer::Sec1(der) => {
-            let pkcs8 = sec1_to_pkcs8(der.secret_sec1_der())?;
-            load_pkcs8(&pkcs8)
-        }
+        rustls_pki_types::PrivateKeyDer::Sec1(key) => load_sec1(key.secret_sec1_der(), leaf),
         _ => Err(Error::General("unsupported private key format".into())),
     }
 }
@@ -701,56 +717,72 @@ fn load_pkcs8(der: &[u8]) -> Result<SignerKind> {
     ))
 }
 
-fn sec1_to_pkcs8(sec1: &[u8]) -> Result<Vec<u8>> {
-    const P256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
-    const P384: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
-    let curve = if find_subslice(sec1, P256).is_some() {
-        P256
-    } else if find_subslice(sec1, P384).is_some() {
-        P384
-    } else {
-        // Named curve is optional in SEC1. Try P-256 first at the call site by wrapping P-256,
-        // then P-384 if PKCS#8 parsing fails. Here we default to P-256 and the caller retries.
-        P256
-    };
-    Ok(wrap_sec1(sec1, curve))
-}
+fn load_sec1(sec1: &[u8], leaf: &rustls_pki_types::CertificateDer<'_>) -> Result<SignerKind> {
+    const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 
-fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
-fn wrap_sec1(sec1: &[u8], curve_oid: &[u8]) -> Vec<u8> {
-    const EC_PUB: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-    let mut alg = Vec::new();
-    alg.extend_from_slice(EC_PUB);
-    alg.extend_from_slice(curve_oid);
-    let alg = der_tlv(0x30, &alg);
-    let version = der_tlv(0x02, &[0x00]);
-    let private = der_tlv(0x04, sec1);
-    let mut seq = Vec::new();
-    seq.extend_from_slice(&version);
-    seq.extend_from_slice(&alg);
-    seq.extend_from_slice(&private);
-    der_tlv(0x30, &seq)
-}
-
-fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(tag);
-    let len = content.len();
-    if len < 128 {
-        out.push(len as u8);
-    } else if len < 256 {
-        out.push(0x81);
-        out.push(len as u8);
-    } else {
-        out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push(len as u8);
+    // The leaf supplies the curve and public key when the SEC1 fields are absent.
+    let leaf = webpki::EndEntityCert::try_from(leaf)
+        .map_err(|err| Error::InvalidCertificate(crate::verify::map_webpki(err)))?;
+    let spki = leaf.subject_public_key_info();
+    let mut spki = der::sequence(spki.as_ref())?;
+    let mut alg = Rd::new(der::take(&mut spki, 0x30)?);
+    if der::take(&mut alg, 0x06)? != EC_PUBLIC_KEY {
+        return Err(Error::General("SEC1 key requires an EC certificate".into()));
     }
-    out.extend_from_slice(content);
-    out
+    let curve = der::take(&mut alg, 0x06)?;
+    let public = der::take(&mut spki, 0x03)?;
+    let (signing_alg, make_signer): (_, fn(EcdsaKeyPair) -> SignerKind) = match curve {
+        P256 => (
+            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            SignerKind::EcdsaP256,
+        ),
+        P384 => (
+            &signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+            SignerKind::EcdsaP384,
+        ),
+        _ => return Err(Error::General("unsupported SEC1 curve".into())),
+    };
+    if !alg.is_empty() || !spki.is_empty() || public.first() != Some(&0) {
+        return Err(Error::Decode("invalid EC subject public key"));
+    }
+
+    // Borrow the private scalar directly from the caller's DER buffer.
+    let mut key = der::sequence(sec1)?;
+    if der::take(&mut key, 0x02)? != [1] {
+        return Err(Error::Decode("invalid SEC1 version"));
+    }
+    let private = der::take(&mut key, 0x04)?;
+    if key.rest().first() == Some(&0xa0) {
+        let mut params = Rd::new(der::take(&mut key, 0xa0)?);
+        if der::take(&mut params, 0x06)? != curve || !params.is_empty() {
+            return Err(Error::General(
+                "SEC1 curve does not match the certificate".into(),
+            ));
+        }
+    }
+    if key.rest().first() == Some(&0xa1) {
+        let mut embedded = Rd::new(der::take(&mut key, 0xa1)?);
+        if der::take(&mut embedded, 0x03)? != public || !embedded.is_empty() {
+            return Err(Error::General(
+                "SEC1 public key does not match the certificate".into(),
+            ));
+        }
+    }
+    if !key.is_empty() {
+        return Err(Error::Decode("trailing SEC1 data"));
+    }
+    EcdsaKeyPair::from_private_key_and_public_key(
+        signing_alg,
+        private,
+        &public[1..],
+        &SystemRandom::new(),
+    )
+    .map(make_signer)
+    .map_err(|_| {
+        Error::General("invalid SEC1 key or private key does not match certificate".into())
+    })
 }
 
 #[cfg(test)]
@@ -767,19 +799,21 @@ mod tests {
 
     #[test]
     fn rfc8448_key_schedule_and_record() {
-        let ch = include_bytes!("../testdata/rfc8448_ch.bin");
-        let sh = include_bytes!("../testdata/rfc8448_sh.bin");
-        let shared = include_bytes!("../testdata/rfc8448_shared.bin");
-        let record = include_bytes!("../testdata/rfc8448_server_hs_record.bin");
+        // RFC 8448 §3, the simple 1-RTT handshake.
+        let ch = hex(include_str!("../testdata/rfc8448_ch.hex"));
+        let sh = hex(include_str!("../testdata/rfc8448_sh.hex"));
+        let shared = hex(include_str!("../testdata/rfc8448_shared.hex"));
+        let record = hex(include_str!("../testdata/rfc8448_server_hs_record.hex"));
+        assert_eq!([ch.len(), sh.len(), shared.len()], [196, 90, 32]);
         let mut transcript = Vec::new();
-        transcript.extend_from_slice(ch);
-        transcript.extend_from_slice(sh);
+        transcript.extend_from_slice(&ch);
+        transcript.extend_from_slice(&sh);
         let hash = HashAlg::Sha256.hash(&transcript);
         assert_eq!(
             hash,
             hex("86 0c 06 ed c0 78 58 ee 8e 78 f0 e7 42 8c 58 ed d6 b4 3f 2c a3 e6 e9 5f 02 ed 06 3c f0 e1 ca d8")
         );
-        let ks = KeySchedule::from_shared(HashAlg::Sha256, shared, &hash).unwrap();
+        let ks = KeySchedule::from_shared(HashAlg::Sha256, &shared, &hash).unwrap();
         assert_eq!(
             ks.client_hs.as_slice(),
             hex("b3 ed db 12 6e 06 7f 35 a7 80 b3 ab f4 5e 2d 8f 3b 1a 95 07 38 f5 2e 96 00 74 6a 0e 27 a5 5a 21")
@@ -821,7 +855,7 @@ mod tests {
             app.exporter.as_slice(),
             hex("fe 22 f8 81 17 6e da 18 eb 8f 44 52 9e 67 92 c5 0c 9a 3f 89 45 2f 68 d8 ae 31 1b 43 09 d3 cf 50")
         );
-        let verify = KeySchedule::from_shared(HashAlg::Sha256, shared, &hash)
+        let verify = KeySchedule::from_shared(HashAlg::Sha256, &shared, &hash)
             .unwrap()
             .finished_verify_data(
                 &hex("b6 7b 7d 69 0c c1 6c 4e 75 e5 42 13 cb 2d 37 b4 e9 c9 12 bc de d9 10 5d 42 be fd 59 d3 91 ad 38"),
@@ -852,5 +886,63 @@ mod tests {
         share[1] |= 0x0f;
         let err = respond(NamedGroup::X25519MLKEM768, &share).unwrap_err();
         assert!(matches!(err, Error::PeerMisbehaved(_)));
+    }
+
+    #[test]
+    fn traffic_key_checks_sequence_before_aead() {
+        for (suite, limit) in [
+            (SupportedCipherSuite::TLS13_AES_128_GCM_SHA256, 1 << 24),
+            (SupportedCipherSuite::TLS13_AES_256_GCM_SHA384, 1 << 24),
+            (
+                SupportedCipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                u64::MAX,
+            ),
+        ] {
+            let traffic_key =
+                || TrafficKey::from_secret(suite, &vec![0; suite.hash.len()]).unwrap();
+            let mut sealer = traffic_key();
+            let mut opener = traffic_key();
+            assert_eq!(sealer.limit, limit);
+            sealer.leave_records(1);
+            opener.leave_records(1);
+            let record = sealer.seal(CONTENT_APP, b"last").unwrap();
+            let (header, payload) = record.split_at(RECORD_HEADER_LEN);
+            let mut payload = payload.to_vec();
+            assert_eq!(opener.open(header, &mut payload).unwrap(), 5);
+            assert_eq!(
+                unpad(&payload[..5]).unwrap(),
+                (b"last".as_slice(), CONTENT_APP)
+            );
+            assert!(matches!(
+                sealer.seal(CONTENT_APP, b"next"),
+                Err(Error::RecordLimitReached)
+            ));
+            assert!(matches!(
+                opener.open(header, &mut []),
+                Err(Error::RecordLimitReached)
+            ));
+            assert_eq!(sealer.seq, limit);
+            assert_eq!(opener.seq, limit);
+        }
+    }
+
+    #[test]
+    fn shared_secrets_and_hkdf_output_use_zeroizing_owners() {
+        let kem = offer_share(NamedGroup::X25519MLKEM768).unwrap();
+        let KxSecret::Hybrid { dk, .. } = kem.secret else {
+            panic!("expected hybrid share")
+        };
+        let _: Zeroizing<Vec<u8>> = dk;
+        let (private, _) = x25519_keypair().unwrap();
+        let (_, public) = x25519_keypair().unwrap();
+        let shared: Zeroizing<Vec<u8>> = agree(private, &agreement::X25519, &public).unwrap();
+        assert!(reject_zero(&shared).is_ok());
+        assert!(matches!(
+            reject_zero(&[0; 32]),
+            Err(Error::PeerMisbehaved(_))
+        ));
+        let key: Zeroizing<Vec<u8>> =
+            hkdf_expand_label(HashAlg::Sha256, &shared, b"test", b"", 32).unwrap();
+        assert_eq!(key.len(), 32);
     }
 }

@@ -1,4 +1,7 @@
 use core::fmt;
+use std::net::IpAddr;
+
+use rustls_pki_types::DnsName;
 
 use crate::codec::{self, Rd};
 use crate::error::{Error, Result};
@@ -7,6 +10,10 @@ pub(crate) const CONTENT_CCS: u8 = 20;
 pub(crate) const CONTENT_ALERT: u8 = 21;
 pub(crate) const CONTENT_HANDSHAKE: u8 = 22;
 pub(crate) const CONTENT_APP: u8 = 23;
+
+pub(crate) const RECORD_HEADER_LEN: usize = 5;
+pub(crate) const MAX_PLAINTEXT: usize = 1 << 14;
+pub(crate) const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 256;
 
 pub(crate) const HS_CLIENT_HELLO: u8 = 1;
 pub(crate) const HS_SERVER_HELLO: u8 = 2;
@@ -19,12 +26,45 @@ pub(crate) const HS_FINISHED: u8 = 20;
 pub(crate) const HS_KEY_UPDATE: u8 = 24;
 
 pub(crate) const EXT_SERVER_NAME: u16 = 0;
+pub(crate) const EXT_STATUS_REQUEST: u16 = 5;
 pub(crate) const EXT_SUPPORTED_GROUPS: u16 = 10;
 pub(crate) const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 pub(crate) const EXT_ALPN: u16 = 16;
+pub(crate) const EXT_SCT: u16 = 18;
 pub(crate) const EXT_RECORD_SIZE_LIMIT: u16 = 28;
+pub(crate) const EXT_PRE_SHARED_KEY: u16 = 41;
+pub(crate) const EXT_EARLY_DATA: u16 = 42;
 pub(crate) const EXT_SUPPORTED_VERSIONS: u16 = 43;
+pub(crate) const EXT_COOKIE: u16 = 44;
+pub(crate) const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 45;
+pub(crate) const EXT_CERTIFICATE_AUTHORITIES: u16 = 47;
+pub(crate) const EXT_OID_FILTERS: u16 = 48;
+pub(crate) const EXT_POST_HANDSHAKE_AUTH: u16 = 49;
+pub(crate) const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 50;
 pub(crate) const EXT_KEY_SHARE: u16 = 51;
+
+pub(crate) fn is_known_tls13_extension(typ: u16) -> bool {
+    matches!(
+        typ,
+        EXT_SERVER_NAME
+            | EXT_STATUS_REQUEST
+            | EXT_SUPPORTED_GROUPS
+            | EXT_SIGNATURE_ALGORITHMS
+            | EXT_ALPN
+            | EXT_SCT
+            | EXT_RECORD_SIZE_LIMIT
+            | EXT_PRE_SHARED_KEY
+            | EXT_EARLY_DATA
+            | EXT_SUPPORTED_VERSIONS
+            | EXT_COOKIE
+            | EXT_PSK_KEY_EXCHANGE_MODES
+            | EXT_CERTIFICATE_AUTHORITIES
+            | EXT_OID_FILTERS
+            | EXT_POST_HANDSHAKE_AUTH
+            | EXT_SIGNATURE_ALGORITHMS_CERT
+            | EXT_KEY_SHARE
+    )
+}
 
 pub(crate) const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
 pub(crate) const SIG_ECDSA_P384_SHA384: u16 = 0x0503;
@@ -32,6 +72,9 @@ pub(crate) const SIG_RSA_PSS_SHA256: u16 = 0x0804;
 pub(crate) const SIG_RSA_PSS_SHA384: u16 = 0x0805;
 pub(crate) const SIG_RSA_PSS_SHA512: u16 = 0x0806;
 pub(crate) const SIG_ED25519: u16 = 0x0807;
+pub(crate) const SIG_RSA_PKCS1_SHA256: u16 = 0x0401;
+pub(crate) const SIG_RSA_PKCS1_SHA384: u16 = 0x0501;
+pub(crate) const SIG_RSA_PKCS1_SHA512: u16 = 0x0601;
 
 pub(crate) const TLS12: u16 = 0x0303;
 pub(crate) const TLS13: u16 = 0x0304;
@@ -135,6 +178,7 @@ pub enum AlertDescription {
     ProtocolVersion,
     InternalError,
     MissingExtension,
+    UnsupportedExtension,
     UnrecognizedName,
     NoApplicationProtocol,
     Unknown(u8),
@@ -158,6 +202,7 @@ impl AlertDescription {
             70 => Self::ProtocolVersion,
             80 => Self::InternalError,
             109 => Self::MissingExtension,
+            110 => Self::UnsupportedExtension,
             112 => Self::UnrecognizedName,
             120 => Self::NoApplicationProtocol,
             other => Self::Unknown(other),
@@ -181,6 +226,7 @@ impl AlertDescription {
             Self::ProtocolVersion => 70,
             Self::InternalError => 80,
             Self::MissingExtension => 109,
+            Self::UnsupportedExtension => 110,
             Self::UnrecognizedName => 112,
             Self::NoApplicationProtocol => 120,
             Self::Unknown(v) => v,
@@ -198,28 +244,24 @@ impl fmt::Display for AlertDescription {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Extension {
+pub(crate) struct Extension<'a> {
     pub(crate) typ: u16,
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: &'a [u8],
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ClientHello {
-    #[allow(dead_code)]
-    pub(crate) random: [u8; 32],
+pub(crate) struct ClientHello<'a> {
     pub(crate) session_id: Vec<u8>,
     pub(crate) cipher_suites: Vec<u16>,
-    #[allow(dead_code)]
-    pub(crate) compression: Vec<u8>,
-    pub(crate) extensions: Vec<Extension>,
+    pub(crate) extensions: Vec<Extension<'a>>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ServerHello {
+pub(crate) struct ServerHello<'a> {
     pub(crate) random: [u8; 32],
     pub(crate) session_id: Vec<u8>,
     pub(crate) cipher_suite: u16,
-    pub(crate) extensions: Vec<Extension>,
+    pub(crate) extensions: Vec<Extension<'a>>,
 }
 
 pub(crate) fn handshake_msg(typ: u8, body: &[u8]) -> Result<Vec<u8>> {
@@ -233,32 +275,43 @@ pub(crate) fn handshake_msg(typ: u8, body: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn parse_extensions(data: &[u8]) -> Result<Vec<Extension>> {
+pub(crate) fn parse_extensions(data: &[u8]) -> Result<Vec<Extension<'_>>> {
     let mut rd = Rd::new(data);
     let body = rd.vec16()?;
     if !rd.is_empty() {
         return Err(Error::Decode("trailing data after extensions"));
     }
+    parse_extension_entries(body)
+}
+
+fn parse_extension_entries(body: &[u8]) -> Result<Vec<Extension<'_>>> {
     let mut ext = Rd::new(body);
+    let mut seen = [0u64; 1024];
     let mut out = Vec::new();
     while !ext.is_empty() {
         let typ = ext.u16()?;
-        let payload = ext.vec16()?.to_vec();
-        if out.iter().any(|e: &Extension| e.typ == typ) {
+        let data = ext.vec16()?;
+        if !insert_id(&mut seen, typ) {
             return Err(Error::PeerMisbehaved("duplicate extension"));
         }
-        out.push(Extension { typ, data: payload });
+        out.push(Extension { typ, data });
     }
     Ok(out)
 }
 
-pub(crate) fn find_ext(exts: &[Extension], typ: u16) -> Option<&[u8]> {
-    exts.iter()
-        .find(|e| e.typ == typ)
-        .map(|e| e.data.as_slice())
+fn insert_id(seen: &mut [u64; 1024], id: u16) -> bool {
+    let word = &mut seen[id as usize / 64];
+    let bit = 1 << (id % 64);
+    let absent = *word & bit == 0;
+    *word |= bit;
+    absent
 }
 
-pub(crate) fn parse_client_hello(msg: &[u8]) -> Result<ClientHello> {
+pub(crate) fn find_ext<'a>(exts: &[Extension<'a>], typ: u16) -> Option<&'a [u8]> {
+    exts.iter().find(|e| e.typ == typ).map(|e| e.data)
+}
+
+pub(crate) fn parse_client_hello(msg: &[u8]) -> Result<ClientHello<'_>> {
     if msg.len() < 4 || msg[0] != HS_CLIENT_HELLO {
         return Err(Error::Decode("not a ClientHello"));
     }
@@ -273,9 +326,7 @@ pub(crate) fn parse_client_hello(msg: &[u8]) -> Result<ClientHello> {
             "ClientHello legacy_version must be 0x0303",
         ));
     }
-    let random_bytes = rd.take(32)?;
-    let mut random = [0u8; 32];
-    random.copy_from_slice(random_bytes);
+    rd.take(32)?;
     let session_id = rd.vec8()?.to_vec();
     if session_id.len() > 32 {
         return Err(Error::PeerMisbehaved("legacy_session_id longer than 32"));
@@ -288,9 +339,10 @@ pub(crate) fn parse_client_hello(msg: &[u8]) -> Result<ClientHello> {
         .chunks(2)
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .collect();
-    let compression = rd.vec8()?.to_vec();
-    if !compression.contains(&0) {
-        return Err(Error::PeerMisbehaved("null compression not offered"));
+    if rd.vec8()? != [0] {
+        return Err(Error::PeerMisbehaved(
+            "expected exactly one null compression method",
+        ));
     }
     let extensions = if rd.is_empty() {
         Vec::new()
@@ -298,15 +350,13 @@ pub(crate) fn parse_client_hello(msg: &[u8]) -> Result<ClientHello> {
         parse_extensions(rd.rest())?
     };
     Ok(ClientHello {
-        random,
         session_id,
         cipher_suites,
-        compression,
         extensions,
     })
 }
 
-pub(crate) fn parse_server_hello(msg: &[u8]) -> Result<ServerHello> {
+pub(crate) fn parse_server_hello(msg: &[u8]) -> Result<ServerHello<'_>> {
     if msg.len() < 4 || msg[0] != HS_SERVER_HELLO {
         return Err(Error::Decode("not a ServerHello"));
     }
@@ -340,7 +390,7 @@ pub(crate) fn parse_server_hello(msg: &[u8]) -> Result<ServerHello> {
 pub(crate) fn parse_u16_list(data: &[u8]) -> Result<Vec<u16>> {
     let mut rd = Rd::new(data);
     let list = rd.vec16()?;
-    if !rd.is_empty() || list.len() % 2 != 0 {
+    if !rd.is_empty() || list.is_empty() || list.len() % 2 != 0 {
         return Err(Error::Decode("u16 list"));
     }
     Ok(list
@@ -361,27 +411,41 @@ pub(crate) fn parse_versions(data: &[u8]) -> Result<Vec<u16>> {
         .collect())
 }
 
-pub(crate) fn parse_key_shares(data: &[u8]) -> Result<Vec<(u16, Vec<u8>)>> {
+pub(crate) fn parse_key_shares<'a>(data: &'a [u8], groups: &[u16]) -> Result<Vec<(u16, &'a [u8])>> {
     let mut rd = Rd::new(data);
     let list = rd.vec16()?;
     if !rd.is_empty() {
         return Err(Error::Decode("key_share"));
     }
     let mut body = Rd::new(list);
+    let mut groups = groups.iter();
+    let mut seen = [0u64; 1024];
     let mut out = Vec::new();
     while !body.is_empty() {
         let group = body.u16()?;
-        let share = body.vec16()?.to_vec();
+        let share = body.vec16()?;
+        if share.is_empty() {
+            return Err(Error::Decode("empty key exchange"));
+        }
+        if !insert_id(&mut seen, group) {
+            return Err(Error::PeerMisbehaved("duplicate key share"));
+        }
+        // Key shares must be a subsequence of supported_groups in the same order.
+        if !groups.any(|id| *id == group) {
+            return Err(Error::PeerMisbehaved(
+                "key shares do not match supported_groups",
+            ));
+        }
         out.push((group, share));
     }
     Ok(out)
 }
 
-pub(crate) fn parse_server_share(data: &[u8]) -> Result<(u16, Vec<u8>)> {
+pub(crate) fn parse_server_share(data: &[u8]) -> Result<(u16, &[u8])> {
     let mut rd = Rd::new(data);
     let group = rd.u16()?;
-    let share = rd.vec16()?.to_vec();
-    if !rd.is_empty() {
+    let share = rd.vec16()?;
+    if !rd.is_empty() || share.is_empty() {
         return Err(Error::Decode("server key_share"));
     }
     Ok((group, share))
@@ -411,26 +475,42 @@ pub(crate) fn parse_alpn(data: &[u8]) -> Result<Vec<Vec<u8>>> {
 pub(crate) fn parse_sni(data: &[u8]) -> Result<Option<String>> {
     let mut rd = Rd::new(data);
     let list = rd.vec16()?;
-    if !rd.is_empty() {
+    if !rd.is_empty() || list.is_empty() {
         return Err(Error::Decode("server_name"));
     }
     let mut body = Rd::new(list);
-    let mut host = None;
-    while !body.is_empty() {
-        let typ = body.u8()?;
-        let name = body.vec16()?;
-        if typ == 0 && host.is_none() {
-            if name.is_empty() || name.len() > 255 || name.contains(&0) {
-                return Err(Error::PeerMisbehaved("invalid SNI host name"));
-            }
-            let text = std::str::from_utf8(name).map_err(|_| Error::Decode("SNI is not UTF-8"))?;
-            host = Some(text.to_string());
-        }
+    // Only host_name has a defined encoding. A second entry is either a
+    // duplicate host_name or a name whose framing we cannot validate.
+    let typ = body.u8()?;
+    if typ != 0 {
+        return Err(Error::PeerMisbehaved("unsupported SNI name type"));
     }
-    Ok(host)
+    let name = body.vec16()?;
+    if !body.is_empty() {
+        return Err(Error::PeerMisbehaved("extra name in SNI list"));
+    }
+    let text = std::str::from_utf8(name).map_err(|_| Error::Decode("SNI is not UTF-8"))?;
+    // Ignore IP literals for compatibility. They are never names to acknowledge.
+    if text.parse::<IpAddr>().is_ok() {
+        return Ok(None);
+    }
+    validate_sni_dns(text)?;
+    Ok(Some(text.to_ascii_lowercase()))
 }
 
-pub(crate) fn parse_certificate(msg: &[u8]) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn validate_sni_dns(text: &str) -> Result<()> {
+    if text.ends_with('.') || text.contains('_') || DnsName::try_from(text).is_err() {
+        return Err(Error::PeerMisbehaved("invalid SNI host name"));
+    }
+    Ok(())
+}
+
+pub(crate) struct CertificateEntry<'a> {
+    pub(crate) der: &'a [u8],
+    pub(crate) extensions: Vec<Extension<'a>>,
+}
+
+pub(crate) fn parse_certificate(msg: &[u8]) -> Result<Vec<CertificateEntry<'_>>> {
     if msg.len() < 4 || msg[0] != HS_CERTIFICATE {
         return Err(Error::Decode("not a Certificate"));
     }
@@ -445,19 +525,21 @@ pub(crate) fn parse_certificate(msg: &[u8]) -> Result<Vec<Vec<u8>>> {
             "certificate_request_context is not supported",
         ));
     }
-    let list = rd.vec24_owned()?;
+    let list_len = rd.u24()?;
+    let list = rd.take(list_len)?;
     if !rd.is_empty() {
         return Err(Error::Decode("trailing certificate data"));
     }
-    let mut body = Rd::new(&list);
+    let mut body = Rd::new(list);
     let mut certs = Vec::new();
     while !body.is_empty() {
-        let der = body.vec24_owned()?;
+        let len = body.u24()?;
+        let der = body.take(len)?;
         if der.is_empty() {
             return Err(Error::Decode("empty certificate"));
         }
-        let _exts = body.vec16()?;
-        certs.push(der);
+        let extensions = parse_extension_entries(body.vec16()?)?;
+        certs.push(CertificateEntry { der, extensions });
         if certs.len() > 16 {
             return Err(Error::PeerMisbehaved("too many certificates"));
         }
@@ -468,14 +550,51 @@ pub(crate) fn parse_certificate(msg: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(certs)
 }
 
-impl<'a> Rd<'a> {
-    fn vec24_owned(&mut self) -> Result<Vec<u8>> {
-        let n = self.u24()?;
-        if n > 128 * 1024 {
-            return Err(Error::Decode("certificate element too large"));
-        }
-        Ok(self.take(n)?.to_vec())
+pub(crate) fn validate_psk_modes(data: &[u8]) -> Result<()> {
+    let mut rd = Rd::new(data);
+    if rd.vec8()?.is_empty() || !rd.is_empty() {
+        return Err(Error::Decode("invalid psk_key_exchange_modes"));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_psk_offer(data: &[u8]) -> Result<()> {
+    let mut rd = Rd::new(data);
+    let mut identities = Rd::new(rd.vec16()?);
+    let mut binders = Rd::new(rd.vec16()?);
+    if identities.is_empty() || binders.is_empty() || !rd.is_empty() {
+        return Err(Error::Decode("invalid pre_shared_key lists"));
+    }
+    while !identities.is_empty() {
+        if identities.vec16()?.is_empty() {
+            return Err(Error::Decode("empty PSK identity"));
+        }
+        identities.take(4)?; // obfuscated_ticket_age
+        if binders.is_empty() {
+            return Err(Error::PeerMisbehaved("too few PSK binders"));
+        }
+        if binders.vec8()?.len() < 32 {
+            return Err(Error::Decode("short PSK binder"));
+        }
+    }
+    if !binders.is_empty() {
+        return Err(Error::PeerMisbehaved("too many PSK binders"));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_new_session_ticket(body: &[u8]) -> Result<Vec<Extension<'_>>> {
+    let mut rd = Rd::new(body);
+    rd.take(8)?; // ticket_lifetime and ticket_age_add
+    rd.vec8()?; // ticket_nonce
+    if rd.vec16()?.is_empty() {
+        return Err(Error::Decode("empty session ticket"));
+    }
+    let extensions = rd.vec16()?;
+    if !rd.is_empty() || extensions.len() == u16::MAX as usize {
+        return Err(Error::Decode("invalid ticket extensions length"));
+    }
+    parse_extension_entries(extensions)
 }
 
 pub(crate) fn parse_cert_verify(msg: &[u8]) -> Result<(u16, Vec<u8>)> {

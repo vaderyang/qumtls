@@ -1,7 +1,6 @@
 use std::io::{self, Read, Write};
 
 use crate::conn::ConnIo;
-use crate::error::Error;
 
 /// A borrowed TLS connection and socket, in the shape of rustls's `Stream`.
 pub struct Stream<'a, C, T> {
@@ -40,30 +39,14 @@ fn drive_read<C: ConnIo, T: Read + Write>(
     sock: &mut T,
     buf: &mut [u8],
 ) -> io::Result<usize> {
-    while conn.plaintext_len() == 0 {
-        if conn.peer_closed() {
-            return Ok(0);
+    if buf.is_empty() || conn.plaintext_len() > 0 {
+        return conn.read_plaintext(buf);
+    }
+    conn.complete_prior_io(sock)?;
+    while conn.wants_read() {
+        if conn.complete_io(sock)? == (0, 0) {
+            break;
         }
-        while conn.wants_write() {
-            if conn.write_tls(sock)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "write_tls wrote zero bytes",
-                ));
-            }
-        }
-        if !conn.wants_read() {
-            return Ok(0);
-        }
-        let n = conn.read_tls(sock)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "socket closed before a TLS close_notify",
-            ));
-        }
-        conn.process_new_packets()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     }
     conn.read_plaintext(buf)
 }
@@ -73,33 +56,13 @@ fn drive_write<C: ConnIo, T: Read + Write>(
     sock: &mut T,
     buf: &[u8],
 ) -> io::Result<usize> {
+    conn.complete_prior_io(sock)?;
     let n = conn.write_plaintext(buf)?;
-    loop {
-        let handshaking = conn.is_handshaking();
-        while conn.wants_write() {
-            if conn.write_tls(sock)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "write_tls wrote zero bytes",
-                ));
-            }
-        }
-        if !handshaking {
-            return Ok(n);
-        }
-        if !conn.wants_read() {
-            return Ok(n);
-        }
-        let read = conn.read_tls(sock)?;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "socket closed during the TLS handshake",
-            ));
-        }
-        conn.process_new_packets()
-            .map_err(|err: Error| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if n > 0 {
+        // The accepted count controls which bytes the caller can safely retry.
+        let _ = conn.complete_io(sock);
     }
+    Ok(n)
 }
 
 impl<C: ConnIo, T: Read + Write> Read for Stream<'_, C, T> {
@@ -114,14 +77,7 @@ impl<C: ConnIo, T: Read + Write> Write for Stream<'_, C, T> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        while self.conn.wants_write() {
-            if self.conn.write_tls(self.sock)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "write_tls wrote zero bytes",
-                ));
-            }
-        }
+        self.conn.complete_prior_io(self.sock)?;
         self.sock.flush()
     }
 }
@@ -138,14 +94,7 @@ impl<C: ConnIo, T: Read + Write> Write for StreamOwned<C, T> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        while self.conn.wants_write() {
-            if self.conn.write_tls(&mut self.sock)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "write_tls wrote zero bytes",
-                ));
-            }
-        }
+        self.conn.complete_prior_io(&mut self.sock)?;
         self.sock.flush()
     }
 }

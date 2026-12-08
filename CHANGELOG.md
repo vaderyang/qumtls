@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Require authenticated closure after the handshake and preserve separate read and write closure. Reject records that cross handshake protection levels, violate size limits, or interleave a partial handshake message.
+- Match rustls 0.23 reader EOF and backpressure semantics and preserve accepted write counts across transport errors. Flush handshake flights and drive reads on established connections.
+- Require successful Finished verification before exporting key material, expose peer certificates after CertificateVerify, and release spent traffic secrets. Enforce a `2^24`-record cap for AES-GCM traffic keys and reject empty exporter labels.
+- Enforce X.509 KeyUsage on server leaves and verified intermediates, support parameterless P-384 SEC1 keys, and advertise certificate signature algorithms separately from CertificateVerify.
+- Validate server extensions, ClientHello offers, SNI, CCS, and tickets. Bound ClientHello parsing work and reject invalid group, ALPN, and fragment settings at connection setup.
+- Restore the RFC 8448 trace fixtures as hex and cover the protocol and I/O changes with regression tests.
+
 ## 0.1.0
 
 First implementation of `qum_rustls`.

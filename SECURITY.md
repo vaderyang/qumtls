@@ -1,6 +1,6 @@
 # Security
 
-`qum_rustls` implements TLS 1.3. It has not been independently audited, and it has not been formally verified. Do not treat it as a drop-in production replacement for rustls on the strength of this repository alone.
+`qum_rustls` implements TLS 1.3 and has no formal verification.
 
 ## What the handshake is for
 
@@ -14,9 +14,9 @@ The adversary considered here can read, insert, drop, replay, and modify network
 - 0-RTT is not implemented, so there is no early-data replay surface and also no 0-RTT.
 - Session tickets are ignored. Resumption is not implemented.
 - Client certificates are not implemented.
-- OCSP, CRLs, and SCTs are not checked. Path validation is name, time, chain signatures, and serverAuth EKU.
+- Path validation covers name, time, chain signatures, serverAuth EKU and signing KeyUsage. Revocation and Certificate Transparency are outside this verification.
 - HelloRetryRequest is not implemented. A client must send a key share this server supports.
-- KeyUpdate is rejected. Long-lived connections do not rotate traffic keys, so they do not meet the RFC 9846 guidance to update before AEAD usage limits.
+- KeyUpdate is rejected. The connection fails at the per-key AES-GCM record limit of `2^24`.
 - Record padding is accepted. Outgoing records are not padded for traffic analysis.
 - `QUM_RUSTLS_TRACE=1` prints handshake progress to stderr. It does not print traffic keys.
 

@@ -81,6 +81,11 @@ fn identity(alg: &str) -> Identity {
             "/CN=localhost",
         ]);
     } else {
+        let server_curve = if alg == "p384" {
+            "ec_paramgen_curve:P-384"
+        } else {
+            "ec_paramgen_curve:P-256"
+        };
         openssl(&[
             "req",
             "-x509",
@@ -108,7 +113,7 @@ fn identity(alg: &str) -> Identity {
             "-newkey",
             "ec",
             "-pkeyopt",
-            "ec_paramgen_curve:P-256",
+            server_curve,
             "-sha256",
             "-nodes",
             "-keyout",
@@ -372,4 +377,230 @@ fn rejects_wrong_server_name() {
     }
     assert!(failed, "expected the name check to fail");
     let _ = std::fs::remove_dir_all(&id.dir);
+}
+
+fn issue_cert(
+    id: &Identity,
+    csr: &str,
+    issuer_cert: &str,
+    issuer_key: &str,
+    cert: &str,
+    extensions: &str,
+) -> CertificateDer<'static> {
+    let extension_file = id.dir.join("issue.cnf");
+    std::fs::write(&extension_file, extensions).unwrap();
+    let csr = id.dir.join(csr);
+    let issuer_cert = id.dir.join(issuer_cert);
+    let issuer_key = id.dir.join(issuer_key);
+    let cert = id.dir.join(cert);
+    openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        csr.to_str().unwrap(),
+        "-CA",
+        issuer_cert.to_str().unwrap(),
+        "-CAkey",
+        issuer_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        cert.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        extension_file.to_str().unwrap(),
+    ]);
+    CertificateDer::from_pem_file(cert).unwrap()
+}
+
+fn verify_external_chain(
+    id: &Identity,
+    root: CertificateDer<'static>,
+    chain: Vec<CertificateDer<'static>>,
+) -> Result<(), qum_rustls::Error> {
+    // The reference server can offer a signing key whose certificate lacks digitalSignature.
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain, id.key.clone_key())
+        .unwrap();
+    let mut server = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(root).unwrap();
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut client =
+        ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+            .unwrap();
+    let mut hello = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut hello).unwrap();
+    }
+    let mut hello = hello.as_slice();
+    while !hello.is_empty() {
+        assert_ne!(server.read_tls(&mut hello).unwrap(), 0);
+        server.process_new_packets().unwrap();
+    }
+    let mut flight = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut flight).unwrap();
+    }
+    push(&mut client, &flight, false)?;
+    assert_eq!(
+        client.handshake_kind(),
+        Some(qum_rustls::HandshakeKind::Full)
+    );
+    let mut finished = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut finished).unwrap();
+    }
+    let mut finished = finished.as_slice();
+    while !finished.is_empty() {
+        assert_ne!(server.read_tls(&mut finished).unwrap(), 0);
+        server.process_new_packets().unwrap();
+    }
+    assert!(!server.is_handshaking());
+    Ok(())
+}
+
+const SERVER_EXTENSIONS: &str =
+    "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n";
+
+#[test]
+fn signing_leaf_key_usage_is_checked_locally_and_on_the_wire() {
+    let id = identity("ecdsa");
+    let root = CertificateDer::from_pem_slice(&id.ca).unwrap();
+    let unsuitable = issue_cert(
+        &id,
+        "server.csr",
+        "ca.crt",
+        "ca.key",
+        "encipher-only.crt",
+        &format!("{SERVER_EXTENSIONS}keyUsage=critical,keyEncipherment\n"),
+    );
+    let result = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![unsuitable.clone()], id.key.clone_key());
+    assert!(
+        matches!(result, Err(qum_rustls::Error::InvalidCertificate(qum_rustls::CertificateError::Other(msg))) if msg.contains("digitalSignature"))
+    );
+    let result = verify_external_chain(&id, root.clone(), vec![unsuitable]);
+    assert!(
+        matches!(result, Err(qum_rustls::Error::InvalidCertificate(qum_rustls::CertificateError::Other(msg))) if msg.contains("digitalSignature"))
+    );
+
+    let unrestricted = issue_cert(
+        &id,
+        "server.csr",
+        "ca.crt",
+        "ca.key",
+        "no-key-usage.crt",
+        SERVER_EXTENSIONS,
+    );
+    assert!(ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![unrestricted.clone()], id.key.clone_key())
+        .is_ok());
+    verify_external_chain(&id, root, vec![unrestricted]).unwrap();
+    std::fs::remove_dir_all(&id.dir).unwrap();
+}
+
+#[test]
+fn key_cert_sign_is_required_only_for_intermediates_on_a_verified_path() {
+    let id = identity("ecdsa");
+    let key = id.dir.join("issuer.key");
+    let csr = id.dir.join("issuer.csr");
+    openssl(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-keyout",
+        key.to_str().unwrap(),
+        "-out",
+        csr.to_str().unwrap(),
+        "-subj",
+        "/CN=Test Intermediate",
+    ]);
+    let restricted = issue_cert(
+        &id,
+        "issuer.csr",
+        "ca.crt",
+        "ca.key",
+        "crl-issuer.crt",
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,cRLSign\n",
+    );
+    let permitted = issue_cert(
+        &id,
+        "issuer.csr",
+        "ca.crt",
+        "ca.key",
+        "cert-issuer.crt",
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n",
+    );
+    let leaf = issue_cert(
+        &id,
+        "server.csr",
+        "crl-issuer.crt",
+        "issuer.key",
+        "issued-leaf.crt",
+        &format!("{SERVER_EXTENSIONS}keyUsage=critical,digitalSignature\n"),
+    );
+    let root = CertificateDer::from_pem_slice(&id.ca).unwrap();
+    assert!(matches!(
+        verify_external_chain(&id, root.clone(), vec![leaf.clone(), restricted.clone()]),
+        Err(qum_rustls::Error::InvalidCertificate(_))
+    ));
+    verify_external_chain(&id, root, vec![leaf.clone(), restricted.clone(), permitted]).unwrap();
+    verify_external_chain(&id, restricted, vec![leaf]).unwrap();
+    std::fs::remove_dir_all(&id.dir).unwrap();
+}
+
+#[test]
+fn p384_sec1_uses_the_matching_leaf_when_parameters_are_omitted() {
+    let mut id = identity("p384");
+    let key_path = id.dir.join("server.key");
+    let sec1_path = id.dir.join("server-sec1.der");
+    openssl(&[
+        "ec",
+        "-in",
+        key_path.to_str().unwrap(),
+        "-outform",
+        "DER",
+        "-out",
+        sec1_path.to_str().unwrap(),
+    ]);
+    let full = std::fs::read(sec1_path).unwrap();
+    assert_eq!(&full[..2], &[0x30, 0x81]);
+    let body = &full[3..];
+    assert_eq!(&body[..5], &[2, 1, 1, 4, 48]);
+    let scalar_end = 5 + 48;
+    assert_eq!(body[scalar_end], 0xa0);
+    let public_start = scalar_end + 2 + usize::from(body[scalar_end + 1]);
+    assert_eq!(body[public_start], 0xa1);
+
+    for include_public in [true, false] {
+        let public = if include_public {
+            &body[public_start..]
+        } else {
+            &[]
+        };
+        let len = u8::try_from(scalar_end + public.len()).unwrap();
+        let mut parameterless = if len < 128 {
+            vec![0x30, len]
+        } else {
+            vec![0x30, 0x81, len]
+        };
+        parameterless.extend_from_slice(&body[..scalar_end]);
+        parameterless.extend_from_slice(public);
+        id.key = qum_rustls::pki_types::PrivateSec1KeyDer::from(parameterless).into();
+        let (mut client, mut server) = pair(&id, None, None, "localhost");
+        drive(&mut client, &mut server, false);
+    }
+    id.key = qum_rustls::pki_types::PrivateSec1KeyDer::from(full).into();
+    let (mut client, mut server) = pair(&id, None, None, "localhost");
+    drive(&mut client, &mut server, false);
+    std::fs::remove_dir_all(&id.dir).unwrap();
 }

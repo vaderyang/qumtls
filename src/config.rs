@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor};
+use zeroize::Zeroizing;
 
 use crate::crypto::{self, SignerKind, SupportedCipherSuite};
 use crate::error::{Error, Result};
-use crate::msgs::NamedGroup;
+use crate::msgs::{NamedGroup, MAX_PLAINTEXT, RECORD_HEADER_LEN};
 use crate::verify::{self, anchor_from_der};
 
 /// Trust anchors used by [`ClientConfig`].
@@ -123,17 +124,19 @@ impl ConfigBuilder<ServerConfig, WantsServerCert> {
         cert_chain: Vec<CertificateDer<'static>>,
         key_der: PrivateKeyDer<'static>,
     ) -> Result<ServerConfig> {
+        let key_der = Zeroizing::new(key_der);
         if cert_chain.is_empty() {
             return Err(Error::General("empty certificate chain".into()));
         }
-        let signer = crypto::load_signer(&key_der)?;
+        let signer = crypto::load_signer(&key_der, &cert_chain[0])?;
         verify::signer_matches_cert(&signer, &cert_chain[0])?;
+        verify::verify_signing_leaf(&cert_chain[0])?;
         Ok(ServerConfig {
             alpn_protocols: Vec::new(),
             max_fragment_size: None,
             ignore_client_order: false,
             cipher_suites: crypto::default_suites(),
-            groups: crypto::default_groups(),
+            groups: crypto::DEFAULT_GROUPS.to_vec(),
             certs: cert_chain,
             signer: Arc::new(signer),
         })
@@ -163,7 +166,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             max_fragment_size: None,
             enable_sni: true,
             cipher_suites: crypto::default_suites(),
-            groups: crypto::default_groups(),
+            groups: crypto::DEFAULT_GROUPS.to_vec(),
             roots: self.state.roots,
         }
     }
@@ -181,7 +184,8 @@ pub struct ServerConfig {
     /// list disables ALPN. If the client offers ALPN and nothing overlaps, the
     /// server sends `no_application_protocol`.
     pub alpn_protocols: Vec<Vec<u8>>,
-    /// Optional cap on plaintext fragment size, in bytes. `None` uses 16 KiB.
+    /// Outgoing fragment size (`32..=16389`), including the record header. TLS 1.3
+    /// encryption adds 17 bytes. `None` allows 16 KiB of plaintext per record.
     pub max_fragment_size: Option<usize>,
     /// When `false` (the default, matching rustls), cipher suites and key
     /// shares follow the client's order. When `true`, `cipher_suites` and
@@ -201,13 +205,10 @@ impl ServerConfig {
         if self.cipher_suites.is_empty() {
             return Err(Error::General("no cipher suites configured".into()));
         }
-        if self.groups.is_empty() {
-            return Err(Error::General("no key-exchange groups configured".into()));
-        }
         if self.certs.is_empty() {
             return Err(Error::General("no server certificate configured".into()));
         }
-        Ok(())
+        check_parameters(&self.groups, &self.alpn_protocols, self.max_fragment_size)
     }
 }
 
@@ -215,7 +216,8 @@ impl ServerConfig {
 pub struct ClientConfig {
     /// ALPN protocols offered to the server, in client preference order.
     pub alpn_protocols: Vec<Vec<u8>>,
-    /// Optional cap on plaintext fragment size, in bytes.
+    /// Outgoing fragment size (`32..=16389`), including the record header. TLS 1.3
+    /// encryption adds 17 bytes. `None` allows 16 KiB of plaintext per record.
     pub max_fragment_size: Option<usize>,
     /// Send the SNI extension for DNS names. Defaults to `true`.
     /// IP addresses never produce SNI, matching rustls.
@@ -233,9 +235,36 @@ impl ClientConfig {
         if self.cipher_suites.is_empty() {
             return Err(Error::General("no cipher suites configured".into()));
         }
-        if self.groups.is_empty() {
-            return Err(Error::General("no key-exchange groups configured".into()));
-        }
-        Ok(())
+        check_parameters(&self.groups, &self.alpn_protocols, self.max_fragment_size)
     }
+}
+
+fn check_parameters(
+    groups: &[NamedGroup],
+    alpn_protocols: &[Vec<u8>],
+    max_fragment_size: Option<usize>,
+) -> Result<()> {
+    if groups.is_empty() {
+        return Err(Error::General("no key-exchange groups configured".into()));
+    }
+    for (index, group) in groups.iter().enumerate() {
+        if !crypto::DEFAULT_GROUPS.contains(group) || groups[..index].contains(group) {
+            return Err(Error::General(format!(
+                "unsupported or duplicate key-exchange group {group}"
+            )));
+        }
+    }
+    if alpn_protocols.iter().any(|p| p.is_empty() || p.len() > 255) {
+        return Err(Error::General(
+            "ALPN protocols must be 1 to 255 bytes".into(),
+        ));
+    }
+    if max_fragment_size
+        .is_some_and(|size| !(32..=MAX_PLAINTEXT + RECORD_HEADER_LEN).contains(&size))
+    {
+        return Err(Error::General(
+            "max_fragment_size must be 32 to 16389 bytes".into(),
+        ));
+    }
+    Ok(())
 }

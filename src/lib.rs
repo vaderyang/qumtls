@@ -15,6 +15,7 @@ mod codec;
 mod config;
 mod conn;
 mod crypto;
+mod der;
 mod error;
 mod msgs;
 mod stream;

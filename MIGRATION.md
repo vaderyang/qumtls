@@ -32,7 +32,7 @@ conn.process_new_packets()?;
 conn.write_tls(&mut sock)?;
 ```
 
-`StreamOwned::new(conn, sock)` works the same way. `conn.server_name()`, `conn.alpn_protocol()`, `conn.negotiated_cipher_suite()`, and `conn.peer_certificates()` are available after the handshake.
+`StreamOwned::new(conn, sock)` works the same way. On the server, `conn.server_name()` gives the validated, lowercase DNS SNI when present. On the client, `conn.peer_certificates()` becomes available after successful CertificateVerify. `conn.handshake_kind()` and the exporter require a successful handshake, and the exporter requires a nonempty label.
 
 ## A client
 
@@ -53,19 +53,29 @@ let mut conn = qum_rustls::ClientConnection::new(Arc::new(config), name)?;
 | rustls | Here |
 | --- | --- |
 | `CryptoProvider`, `builder_with_provider` | Set `config.cipher_suites` and `config.groups`. |
-| `negotiated_key_exchange_group()` returns `&dyn SupportedKxGroup` | Returns `Option<NamedGroup>`. |
+| `negotiated_key_exchange_group()` returns `Option<&dyn SupportedKxGroup>` | Returns `Option<NamedGroup>`. |
 | `SupportedCipherSuite` is provider-specific | Concrete value. Use `.suite()` for the IANA id. |
 | `with_single_cert_with_ocsp` | Not implemented. OCSP is not stapled. |
+| Ed25519 server signing with the ring provider | Server keys support RSA, ECDSA P-256, and ECDSA P-384. Clients can verify Ed25519 server signatures. |
 | `with_cert_resolver` / per-SNI certificates | One chain for every connection. |
 | `with_client_cert_verifier`, `with_client_auth_cert` | Not implemented. |
 | `dangerous().with_custom_certificate_verifier` | Not implemented. |
 | `ClientConnection::new_with_alpn` | Set `ClientConfig::alpn_protocols` before `new`. |
-| `early_data()`, session stores, ticketers | Not implemented. `tls13_tickets_received` counts ignored tickets. |
-| `refresh_traffic_keys` | Not implemented. A peer `KeyUpdate` is fatal. |
+| `early_data()`, session stores, ticketers | Full handshakes only. `tls13_tickets_received` counts well-formed tickets received by clients. |
+| `refresh_traffic_keys` | A peer `KeyUpdate` is fatal. AES-GCM connections fail when another record would exceed `2^24` records under a directional key. |
 | `Acceptor`, `unbuffered`, QUIC, ECH | Not implemented. |
 | `Error` variants | `#[non_exhaustive]` and smaller. Do not match rustls variants exhaustively. |
 | `log` crate | Set `QUM_RUSTLS_TRACE=1` for stderr progress. |
 
-`ignore_client_order` exists and defaults to `false`, as in rustls. When it is `true`, this crate prefers AES-128-GCM, then AES-256-GCM, then ChaCha20-Poly1305. rustls's default provider prefers AES-256-GCM first.
+`ClientConfig::cipher_suites` is the offer order. This crate offers AES-128-GCM first by default. The rustls 0.23 ring provider offers AES-256-GCM first. `ServerConfig::ignore_client_order` defaults to `false`, so the peer's offer order controls selection. When set to `true`, the server uses its configured order.
 
-HelloRetryRequest is not sent. Clients that put only an unsupported group in `key_share` fail the handshake. The default group list includes X25519MLKEM768, X25519, secp256r1, and secp384r1, which covers current browsers, OpenSSL, curl, and a default rustls 0.23 ring client (that client key-shares only secp384r1).
+The server requires a supported share in the first ClientHello. The default group list includes X25519MLKEM768, X25519, secp256r1, and secp384r1. A rustls 0.23 client using the default ring provider initially shares secp384r1.
+
+## I/O and configuration
+
+- For a nonempty destination, `reader()` returns `WouldBlock` when the connection is open and needs more data. It delivers buffered data before returning `UnexpectedEof` on transport truncation or zero after authenticated `close_notify`.
+- `Stream::write` and `StreamOwned::write` complete prior handshake and transport work before accepting plaintext. Once accepted, the byte count tells the caller where to resume. The next operation that drives output or calls `flush` can report a transport error.
+- `complete_io` flushes handshake flights before reading. Once established, it flushes queued TLS bytes or reads if the connection wants input. Premature `close_notify` is a handshake error. After a successful handshake, the notification closes only one direction.
+- `set_buffer_limit` controls outbound buffering, with 64 KiB by default. `Some(0)` prevents new application writes and `None` removes the limit. Record framing and encryption add to the wire bytes. `read_tls` has a separate receive bound and signals backpressure before reading a full buffer.
+- `max_fragment_size` accepts `32..=16389`, as in rustls 0.23. A setting of `4096` budgets 4091 plaintext bytes per outgoing fragment. A protected TLS 1.3 wire record can be 4113 bytes. The setting only affects outgoing fragmentation. A server can also apply a `record_size_limit` offered in ClientHello.
+- Both roles reject duplicate or unsupported configured groups and ALPN identifiers outside 1 to 255 bytes. `with_single_cert` requires a signing-capable leaf when KeyUsage is present. P-256 and P-384 SEC1 keys can use the matching certificate to supply omitted parameters.

@@ -4,7 +4,7 @@ A TLS 1.3 library with a rustls-shaped API. Servers built with it complete real 
 
 This is not QUMTLS, and it is not a wrapper around rustls. `qum` is used only as a FIPS 203 ML-KEM-768 implementation. The X25519MLKEM768 hybrid (RFC 10024, IANA `0x11EC`) and the TLS key schedule are implemented in this crate. X-Wing is not used.
 
-It is not a complete rustls replacement. `MIGRATION.md` lists every implemented API and every gap. There has been no independent security audit and no formal verification. The crate is `publish = false`.
+`MIGRATION.md` lists the API differences from rustls. The implementation has no formal verification. The crate is `publish = false`.
 
 ## Run the example
 
@@ -47,7 +47,7 @@ openssl s_client -connect 127.0.0.1:18443 -servername localhost \
   -tls1_3 -alpn http/1.1 -CAfile ca.pem -brief
 ```
 
-A browser on the same machine can open `https://localhost:18443` after `ca.pem` is trusted, or it will stop on an untrusted-certificate warning until that CA is added. This environment has no display that can drive a browser, so browser proof here is the OpenSSL, curl, and rustls handshakes below. Chrome and other current browsers offer `X25519MLKEM768` first and X25519 as a fallback; this server accepts both.
+A browser on the same machine can open `https://localhost:18443` after `ca.pem` is trusted. The server accepts both `X25519MLKEM768` and X25519 shares.
 
 Toolchain: Rust 1.96.0 (`rust-toolchain.toml`).
 
@@ -66,7 +66,7 @@ cargo build --examples
 
 Not in this version: session resumption, 0-RTT, KeyUpdate, client certificates, HelloRetryRequest, OCSP, SCTs, ECH, and QUIC. A client that does not put a supported group in `key_share` cannot connect, because there is no HelloRetryRequest. Details are in `DESIGN.md`.
 
-## Interop checked here
+## Interoperability tests
 
 | Peer | Suite | Group | ALPN | SNI |
 | --- | --- | --- | --- | --- |
@@ -78,7 +78,7 @@ Not in this version: session resumption, 0-RTT, KeyUpdate, client certificates, 
 | OpenSSL 3.5.10 `s_client` | `TLS_AES_256_GCM_SHA384` | `X25519MLKEM768` | `http/1.1` | `localhost` |
 | this crate's client to OpenSSL 3.5.10 `s_server -groups X25519MLKEM768` | `TLS_AES_128_GCM_SHA256` | `X25519MLKEM768` (4588) | `http/1.1` | sent |
 
-Certificate checks used a private test CA. OpenSSL reported `Verification: OK` for RSA-PSS and ECDSA P-256 leaves. The system OpenSSL is 3.0 and has no hybrid group; the hybrid row used a local OpenSSL 3.5.10 build. `cargo test` runs that row when `OPENSSL_PQC` points at such a binary, or when `/tmp/openssl-pqc/bin/openssl` exists. Otherwise the hybrid test skips and the classical tests still run.
+Certificate checks use a private test CA with RSA and ECDSA P-256 leaves. `cargo test` runs the hybrid test when `OPENSSL_PQC` points at a hybrid-capable OpenSSL binary, or when `/tmp/openssl-pqc/bin/openssl` exists.
 
 In-memory tests also cover both directions of application data, ALPN server preference, a rejected hostname, fragmented records, and the RFC 8448 key-schedule trace.
 

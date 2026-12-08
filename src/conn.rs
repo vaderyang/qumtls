@@ -3,23 +3,28 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 use rustls_pki_types::{CertificateDer, ServerName};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::codec;
 use crate::config::{ClientConfig, ServerConfig};
 use crate::crypto::{
-    self, cert_verify_message, ct_eq, AppSecrets, ClientShare, KeySchedule, SupportedCipherSuite,
-    TrafficKey,
+    self, cert_verify_message, ct_eq, ClientShare, KeySchedule, SupportedCipherSuite, TrafficKey,
 };
 use crate::error::{Error, Result};
 use crate::msgs::{
     self, find_ext, AlertDescription, NamedGroup, ProtocolVersion, CONTENT_ALERT, CONTENT_APP,
-    CONTENT_CCS, CONTENT_HANDSHAKE, EXT_ALPN, EXT_KEY_SHARE, EXT_RECORD_SIZE_LIMIT,
-    EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS,
-    HS_CERTIFICATE, HS_CERT_REQUEST, HS_CERT_VERIFY, HS_CLIENT_HELLO, HS_ENCRYPTED_EXTENSIONS,
-    HS_FINISHED, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET, HS_SERVER_HELLO, SIG_ECDSA_P256_SHA256,
-    SIG_ECDSA_P384_SHA384, SIG_ED25519, SIG_RSA_PSS_SHA256, SIG_RSA_PSS_SHA384, SIG_RSA_PSS_SHA512,
-    TLS13,
+    CONTENT_CCS, CONTENT_HANDSHAKE, EXT_ALPN, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY,
+    EXT_PSK_KEY_EXCHANGE_MODES, EXT_RECORD_SIZE_LIMIT, EXT_SCT, EXT_SERVER_NAME,
+    EXT_SIGNATURE_ALGORITHMS, EXT_SIGNATURE_ALGORITHMS_CERT, EXT_STATUS_REQUEST,
+    EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS, HS_CERTIFICATE, HS_CERT_REQUEST, HS_CERT_VERIFY,
+    HS_CLIENT_HELLO, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET,
+    HS_SERVER_HELLO, MAX_CIPHERTEXT, MAX_PLAINTEXT, RECORD_HEADER_LEN, TLS13,
 };
+use crate::verify::{ADDITIONAL_CERT_SCHEMES, CERT_VERIFY_SCHEMES};
+
+const MAX_BUFFERED_TLS: usize = 256 * 1024;
+const MAX_HANDSHAKE_MESSAGE: usize = 128 * 1024;
+const MAX_DUMMY_CCS: u8 = 2;
 
 /// Which sort of handshake completed.
 ///
@@ -49,6 +54,13 @@ enum State {
     Closed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protection {
+    Plaintext,
+    Handshake,
+    Application,
+}
+
 struct Core {
     role: Role,
     state: State,
@@ -56,20 +68,27 @@ struct Core {
     suite: Option<SupportedCipherSuite>,
     group: Option<NamedGroup>,
     ks: Option<KeySchedule>,
-    app: Option<AppSecrets>,
-    read_key: Option<TrafficKey>,
+    exporter: Option<Zeroizing<Vec<u8>>>,
+    read_key: Option<(Protection, TrafficKey)>,
+    next_read_key: Option<TrafficKey>,
     write_key: Option<TrafficKey>,
     incoming: Vec<u8>,
     incoming_pos: usize,
     outgoing: VecDeque<u8>,
     plaintext: VecDeque<u8>,
     hs_buf: Vec<u8>,
-    pending_app: Vec<u8>,
+    hs_protection: Option<Protection>,
+    pending_app: Zeroizing<Vec<u8>>,
+    pending_peer_certs: Option<Vec<CertificateDer<'static>>>,
     peer_certs: Option<Vec<CertificateDer<'static>>>,
     alpn: Option<Vec<u8>>,
     sni: Option<String>,
-    peer_closed: bool,
-    alert_sent: bool,
+    read_closed: bool,
+    write_closed: bool,
+    transport_eof: bool,
+    transport_needs_flush: bool,
+    handshake_complete: bool,
+    received_ccs: u8,
     failed: Option<Error>,
     buffer_limit: usize,
     max_fragment_cfg: Option<usize>,
@@ -85,6 +104,7 @@ struct Core {
     server_name: Option<ServerName<'static>>,
     enable_sni: bool,
     client_shares: Vec<ClientShare>,
+    offered_extensions: Vec<u16>,
     session_id: Vec<u8>,
 }
 
@@ -114,10 +134,13 @@ impl IoState {
 /// Reads plaintext produced by [`crate::ServerConnection::process_new_packets`]
 /// or [`crate::ClientConnection::process_new_packets`].
 ///
-/// A read of zero means no plaintext is buffered right now. It does not mean
-/// the peer closed the connection unless [`IoState::peer_has_closed`] is true.
+/// For a nonempty destination, reads on an empty buffer return `WouldBlock`
+/// while open, `UnexpectedEof` on transport EOF, or `Ok(0)` after an
+/// authenticated `close_notify`.
 pub struct Reader<'a> {
     plaintext: &'a mut VecDeque<u8>,
+    read_closed: bool,
+    transport_eof: bool,
 }
 
 impl Read for Reader<'_> {
@@ -126,7 +149,16 @@ impl Read for Reader<'_> {
         for (slot, byte) in buf.iter_mut().zip(self.plaintext.drain(..n)) {
             *slot = byte;
         }
-        Ok(n)
+        if n > 0 || buf.is_empty() || self.read_closed {
+            return Ok(n);
+        }
+        if self.transport_eof {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "transport closed without TLS close_notify",
+            ));
+        }
+        Err(io::ErrorKind::WouldBlock.into())
     }
 }
 
@@ -154,21 +186,19 @@ impl Core {
         IoState {
             tls_bytes_to_write: self.outgoing.len(),
             plaintext_bytes_to_read: self.plaintext.len(),
-            peer_has_closed: self.peer_closed,
+            peer_has_closed: self.read_closed,
         }
     }
 
-    fn max_fragment(&self) -> usize {
-        let mut max = 16 * 1024;
-        if let Some(limit) = self.peer_record_limit {
-            max = max.min((limit as usize).saturating_sub(1).max(1));
-        }
-        if let Some(limit) = self.max_fragment_cfg {
-            if limit > 0 {
-                max = max.min(limit);
-            }
-        }
-        max.max(1)
+    fn max_plaintext_fragment(&self) -> usize {
+        self.max_fragment_cfg
+            .map_or(MAX_PLAINTEXT, |limit| limit - RECORD_HEADER_LEN)
+    }
+
+    fn max_protected_fragment(&self) -> usize {
+        let max = self.max_plaintext_fragment();
+        self.peer_record_limit
+            .map_or(max, |limit| max.min(usize::from(limit) - 1))
     }
 
     fn hash_transcript(&self) -> Vec<u8> {
@@ -180,34 +210,67 @@ impl Core {
 
     fn fail(&mut self, alert: AlertDescription, err: Error) -> Error {
         if self.failed.is_none() {
-            self.send_alert(alert);
-            self.failed = Some(err.clone());
-            self.state = State::Closed;
+            let _ = self.send_alert(alert);
+            return self.terminate(err);
         }
         self.failed.clone().unwrap_or(err)
     }
 
-    fn send_alert(&mut self, desc: AlertDescription) {
-        if self.alert_sent {
-            return;
+    fn fail_parse(&mut self, err: Error) -> Error {
+        let alert = match err {
+            Error::PeerMisbehaved(_) => AlertDescription::IllegalParameter,
+            _ => AlertDescription::DecodeError,
+        };
+        self.fail(alert, err)
+    }
+
+    fn terminate(&mut self, err: Error) -> Error {
+        self.state = State::Closed;
+        self.failed = Some(err.clone());
+        self.write_closed = true;
+        self.read_key = None;
+        self.write_key = None;
+        self.next_read_key = None;
+        self.ks = None;
+        self.exporter = None;
+        self.client_shares.clear();
+        self.pending_app.zeroize();
+        self.pending_peer_certs = None;
+        if !self.handshake_complete {
+            self.peer_certs = None;
         }
-        self.alert_sent = true;
-        let fatal = desc != AlertDescription::CloseNotify;
-        let level = if fatal { 2 } else { 1 };
+        self.incoming.clear();
+        self.incoming_pos = 0;
+        self.hs_buf.clear();
+        self.hs_protection = None;
+        err
+    }
+
+    fn send_alert(&mut self, desc: AlertDescription) -> Result<()> {
+        if self.write_closed {
+            return Ok(());
+        }
+        self.write_closed = true;
+        let level = if desc == AlertDescription::CloseNotify {
+            1
+        } else {
+            2
+        };
         let payload = [level, desc.as_u8()];
-        if self.write_key.is_some() {
-            let _ = self.seal_records(CONTENT_ALERT, &payload);
+        if let Some(mut key) = self.write_key.take() {
+            self.outgoing.extend(key.seal(CONTENT_ALERT, &payload)?);
         } else {
             self.queue_plaintext(CONTENT_ALERT, &payload);
         }
-        if fatal {
-            self.state = State::Closed;
-        }
+        Ok(())
     }
 
     fn queue_plaintext(&mut self, content_type: u8, content: &[u8]) {
-        self.outgoing
-            .extend(crypto::plaintext_records(content_type, content));
+        for chunk in content.chunks(self.max_plaintext_fragment()) {
+            let [hi, lo] = (chunk.len() as u16).to_be_bytes();
+            self.outgoing.extend([content_type, 0x03, 0x03, hi, lo]);
+            self.outgoing.extend(chunk);
+        }
     }
 
     fn queue_ccs(&mut self) {
@@ -216,16 +279,19 @@ impl Core {
     }
 
     fn seal_records(&mut self, content_type: u8, content: &[u8]) -> Result<()> {
-        let max = self.max_fragment();
+        let max = self.max_protected_fragment();
+        if self.write_closed {
+            return Err(Error::EncryptError);
+        }
         if content.is_empty() {
             return Ok(());
         }
         let mut produced = Vec::new();
-        {
-            let key = self.write_key.as_mut().ok_or(Error::EncryptError)?;
-            for chunk in content.chunks(max) {
-                produced.extend(key.seal(content_type, chunk)?);
-            }
+        let key = self.write_key.as_mut().ok_or(Error::EncryptError)?;
+        let chunks = content.chunks(max);
+        key.check_records(chunks.len())?;
+        for chunk in chunks {
+            produced.extend(key.seal(content_type, chunk)?);
         }
         self.outgoing.extend(produced);
         Ok(())
@@ -236,27 +302,43 @@ impl Core {
         let hash = suite.hash.hash(&self.transcript);
         let ks = KeySchedule::from_shared(suite.hash, shared, &hash)?;
         let (read_secret, write_secret) = match self.role {
-            Role::Client => (ks.server_hs.clone(), ks.client_hs.clone()),
-            Role::Server => (ks.client_hs.clone(), ks.server_hs.clone()),
+            Role::Client => (&ks.server_hs, &ks.client_hs),
+            Role::Server => (&ks.client_hs, &ks.server_hs),
         };
-        self.read_key = Some(TrafficKey::from_secret(suite, &read_secret)?);
-        self.write_key = Some(TrafficKey::from_secret(suite, &write_secret)?);
+        let read = TrafficKey::from_secret(suite, read_secret)?;
+        self.write_key = Some(TrafficKey::from_secret(suite, write_secret)?);
+        self.read_key = Some((Protection::Handshake, read));
         self.ks = Some(ks);
         Ok(())
     }
 
     fn read_tls(&mut self, rd: &mut dyn Read) -> io::Result<usize> {
-        if self.peer_closed {
+        if self.read_closed || self.transport_eof {
             return Ok(0);
         }
-        let mut buf = [0u8; 8192];
-        let n = rd.read(&mut buf)?;
-        if self.incoming.len() - self.incoming_pos + n > 256 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incoming TLS buffer limit exceeded",
-            ));
+        if let Some(err) = &self.failed {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, err.clone()));
         }
+        if self.plaintext.len() >= MAX_PLAINTEXT {
+            return Err(io::Error::other("received plaintext buffer full"));
+        }
+        let limit = if self.is_handshaking() {
+            MAX_BUFFERED_TLS
+        } else {
+            MAX_CIPHERTEXT + RECORD_HEADER_LEN
+        };
+        let pending = self.incoming.len() - self.incoming_pos;
+        // Decrypted content never grows beyond the size of its wire records.
+        let room = limit
+            .saturating_sub(pending)
+            .min(MAX_BUFFERED_TLS.saturating_sub(pending + self.plaintext.len()));
+        if room == 0 {
+            return Err(io::Error::other("incoming TLS buffer full"));
+        }
+        let mut buf = [0u8; 8192];
+        let read_size = room.min(buf.len());
+        let n = rd.read(&mut buf[..read_size])?;
+        self.transport_eof = n == 0;
         self.incoming.extend_from_slice(&buf[..n]);
         Ok(n)
     }
@@ -282,44 +364,49 @@ impl Core {
     }
 
     fn process_records(&mut self) -> Result<()> {
-        loop {
-            if self.failed.is_some() {
-                return Err(self.failed.clone().unwrap());
-            }
+        while !self.read_closed {
             let available = self.incoming.len() - self.incoming_pos;
-            if available < 5 {
+            if available < RECORD_HEADER_LEN {
                 break;
             }
             let start = self.incoming_pos;
-            let header = [
-                self.incoming[start],
-                self.incoming[start + 1],
-                self.incoming[start + 2],
-                self.incoming[start + 3],
-                self.incoming[start + 4],
-            ];
+            let body = start + RECORD_HEADER_LEN;
+            let header: [u8; RECORD_HEADER_LEN] = self.incoming[start..body].try_into().unwrap();
             let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-            if len > 16 * 1024 + 256 {
+            let limit = if header[0] == CONTENT_APP {
+                MAX_CIPHERTEXT
+            } else {
+                MAX_PLAINTEXT
+            };
+            if len > limit {
                 return Err(self.fail(
                     AlertDescription::RecordOverflow,
                     Error::PeerMisbehaved("record too large"),
                 ));
             }
-            if available < 5 + len {
+            if available < RECORD_HEADER_LEN + len {
                 break;
             }
-            let payload = self.incoming[start + 5..start + 5 + len].to_vec();
-            self.incoming_pos = start + 5 + len;
+            let payload = self.incoming[body..body + len].to_vec();
+            self.incoming_pos = body + len;
             if self.incoming_pos > 8 * 1024 && self.incoming_pos * 2 > self.incoming.len() {
                 self.incoming.drain(..self.incoming_pos);
                 self.incoming_pos = 0;
             }
             self.handle_record(header, payload)?;
         }
+        if self.read_closed || self.incoming_pos == self.incoming.len() {
+            self.incoming.clear();
+            self.incoming_pos = 0;
+        }
         Ok(())
     }
 
-    fn handle_record(&mut self, header: [u8; 5], mut payload: Vec<u8>) -> Result<()> {
+    fn handle_record(
+        &mut self,
+        header: [u8; RECORD_HEADER_LEN],
+        mut payload: Vec<u8>,
+    ) -> Result<()> {
         let version = u16::from_be_bytes([header[1], header[2]]);
         if !(0x0301..=0x0303).contains(&version) {
             return Err(self.fail(
@@ -329,7 +416,12 @@ impl Core {
         }
         match header[0] {
             CONTENT_CCS => {
-                if self.state == State::Connected || self.state == State::Closed {
+                if !self.is_handshaking()
+                    || self.state == State::ServerWaitClientHello
+                    || (self.state == State::ClientWaitServerHello && self.wants_write())
+                    || self.hs_protection.is_some()
+                    || self.received_ccs == MAX_DUMMY_CCS
+                {
                     return Err(self.fail(
                         AlertDescription::UnexpectedMessage,
                         Error::InappropriateMessage,
@@ -341,31 +433,41 @@ impl Core {
                         Error::PeerMisbehaved("invalid change_cipher_spec"),
                     ));
                 }
+                self.received_ccs += 1;
                 Ok(())
             }
-            CONTENT_ALERT if self.read_key.is_none() => self.handle_alert(&payload),
-            CONTENT_HANDSHAKE if self.read_key.is_none() => self.push_handshake(&payload),
             CONTENT_APP => {
-                if self.read_key.is_none() {
+                let Some((protection, key)) = self.read_key.as_mut() else {
                     return Err(self.fail(
                         AlertDescription::UnexpectedMessage,
                         Error::InappropriateMessage,
                     ));
-                }
-                let n = match self.read_key.as_mut().unwrap().open(&header, &mut payload) {
+                };
+                let protection = *protection;
+                let n = match key.open(&header, &mut payload) {
                     Ok(n) => n,
+                    Err(err @ Error::RecordLimitReached) => {
+                        return Err(self.fail(AlertDescription::InternalError, err));
+                    }
                     Err(err) => {
                         return Err(self.fail(AlertDescription::BadRecordMac, err));
                     }
                 };
+                if n > MAX_PLAINTEXT + 1 {
+                    return Err(self.fail(
+                        AlertDescription::RecordOverflow,
+                        Error::PeerMisbehaved("inner plaintext too large"),
+                    ));
+                }
                 let (content, inner) = match crypto::unpad(&payload[..n]) {
                     Ok(v) => v,
                     Err(err) => return Err(self.fail(AlertDescription::DecodeError, err)),
                 };
-                let content = content.to_vec();
-                self.dispatch_inner(inner, &content)
+                self.dispatch_content(protection, inner, content)
             }
-            CONTENT_ALERT => self.handle_alert(&payload),
+            typ @ (CONTENT_HANDSHAKE | CONTENT_ALERT) if self.read_key.is_none() => {
+                self.dispatch_content(Protection::Plaintext, typ, &payload)
+            }
             _ => Err(self.fail(
                 AlertDescription::UnexpectedMessage,
                 Error::InappropriateMessage,
@@ -373,11 +475,22 @@ impl Core {
         }
     }
 
-    fn dispatch_inner(&mut self, content_type: u8, content: &[u8]) -> Result<()> {
+    fn dispatch_content(
+        &mut self,
+        protection: Protection,
+        content_type: u8,
+        content: &[u8],
+    ) -> Result<()> {
+        if self.hs_protection.is_some() && content_type != CONTENT_HANDSHAKE {
+            return Err(self.fail(
+                AlertDescription::UnexpectedMessage,
+                Error::InappropriateMessage,
+            ));
+        }
         match content_type {
-            CONTENT_HANDSHAKE => self.push_handshake(content),
+            CONTENT_HANDSHAKE => self.push_handshake(protection, content),
             CONTENT_APP => {
-                if self.state != State::Connected {
+                if protection != Protection::Application {
                     return Err(self.fail(
                         AlertDescription::UnexpectedMessage,
                         Error::InappropriateMessage,
@@ -395,35 +508,33 @@ impl Core {
     }
 
     fn handle_alert(&mut self, payload: &[u8]) -> Result<()> {
-        if payload.len() < 2 {
+        if payload.len() != 2 || !matches!(payload[0], 1 | 2) {
             return Err(self.fail(
                 AlertDescription::DecodeError,
-                Error::Decode("truncated alert"),
+                Error::Decode("invalid alert"),
             ));
         }
         let desc = AlertDescription::from_u8(payload[1]);
-        if desc == AlertDescription::CloseNotify {
-            self.peer_closed = true;
+        if desc == AlertDescription::CloseNotify && self.handshake_complete {
+            self.read_closed = true;
+            self.read_key = None;
             return Ok(());
         }
-        self.peer_closed = true;
-        self.state = State::Closed;
-        let err = Error::AlertReceived(desc);
-        self.failed = Some(err.clone());
-        Err(err)
+        Err(self.terminate(Error::AlertReceived(desc)))
     }
 
-    fn push_handshake(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.hs_buf.len() + bytes.len() > 256 * 1024 {
+    fn push_handshake(&mut self, protection: Protection, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() || self.hs_protection.is_some_and(|level| level != protection) {
             return Err(self.fail(
-                AlertDescription::DecodeError,
-                Error::Decode("handshake too large"),
+                AlertDescription::UnexpectedMessage,
+                Error::InappropriateMessage,
             ));
         }
+        self.hs_protection = Some(protection);
         self.hs_buf.extend_from_slice(bytes);
         while self.hs_buf.len() >= 4 {
             let len = codec::u24_at(&self.hs_buf[1..4]);
-            if len > 128 * 1024 {
+            if len > MAX_HANDSHAKE_MESSAGE {
                 return Err(self.fail(
                     AlertDescription::DecodeError,
                     Error::Decode("handshake message too large"),
@@ -432,22 +543,31 @@ impl Core {
             if self.hs_buf.len() < 4 + len {
                 break;
             }
+            let changes_keys = matches!(
+                (self.state, self.hs_buf[0]),
+                (State::ServerWaitClientHello, HS_CLIENT_HELLO)
+                    | (State::ClientWaitServerHello, HS_SERVER_HELLO)
+                    | (
+                        State::ClientWaitFinished | State::ServerWaitFinished,
+                        HS_FINISHED
+                    )
+            );
+            if changes_keys && self.hs_buf.len() != 4 + len {
+                return Err(self.fail(
+                    AlertDescription::UnexpectedMessage,
+                    Error::InappropriateMessage,
+                ));
+            }
             let msg: Vec<u8> = self.hs_buf.drain(..4 + len).collect();
             self.on_handshake(&msg)?;
-            if self.failed.is_some() {
-                return Err(self.failed.clone().unwrap());
-            }
+        }
+        if self.hs_buf.is_empty() {
+            self.hs_protection = None;
         }
         Ok(())
     }
 
     fn on_handshake(&mut self, msg: &[u8]) -> Result<()> {
-        if msg.is_empty() {
-            return Err(self.fail(
-                AlertDescription::DecodeError,
-                Error::Decode("empty handshake"),
-            ));
-        }
         if self.state == State::Connected {
             return self.post_handshake(msg);
         }
@@ -463,7 +583,24 @@ impl Core {
 
     fn post_handshake(&mut self, msg: &[u8]) -> Result<()> {
         match msg[0] {
-            HS_NEW_SESSION_TICKET => {
+            HS_NEW_SESSION_TICKET if self.role == Role::Client => {
+                let exts = msgs::parse_new_session_ticket(&msg[4..])
+                    .map_err(|err| self.fail_parse(err))?;
+                for ext in exts {
+                    match ext.typ {
+                        EXT_EARLY_DATA if ext.data.len() == 4 => (),
+                        EXT_EARLY_DATA => {
+                            return Err(self.fail_parse(Error::Decode("ticket early_data length")))
+                        }
+                        typ if msgs::is_known_tls13_extension(typ) => {
+                            return Err(self.fail(
+                                AlertDescription::IllegalParameter,
+                                Error::PeerMisbehaved("extension forbidden in NewSessionTicket"),
+                            ));
+                        }
+                        _ => (), // Unrecognized ticket extensions are ignored.
+                    }
+                }
                 self.tickets = self.tickets.saturating_add(1);
                 Ok(())
             }
@@ -543,45 +680,62 @@ impl Core {
                 ));
             }
         };
-        let shares = match find_ext(&ch.extensions, EXT_KEY_SHARE) {
-            Some(data) => match msgs::parse_key_shares(data) {
-                Ok(v) => v,
-                Err(err) => return Err(self.fail(AlertDescription::DecodeError, err)),
-            },
-            None => {
+        let modes = find_ext(&ch.extensions, EXT_PSK_KEY_EXCHANGE_MODES);
+        if let Some(data) = modes {
+            msgs::validate_psk_modes(data).map_err(|err| self.fail_parse(err))?;
+        }
+        let psk = find_ext(&ch.extensions, EXT_PRE_SHARED_KEY);
+        if let Some(data) = psk {
+            if ch.extensions.last().map(|ext| ext.typ) != Some(EXT_PRE_SHARED_KEY) {
+                return Err(self.fail_parse(Error::PeerMisbehaved(
+                    "pre_shared_key must be the last extension",
+                )));
+            }
+            if modes.is_none() {
                 return Err(self.fail(
                     AlertDescription::MissingExtension,
-                    Error::PeerIncompatible("missing key_share"),
+                    Error::PeerMisbehaved("missing psk_key_exchange_modes"),
                 ));
             }
-        };
-        let offered_groups = match find_ext(&ch.extensions, EXT_SUPPORTED_GROUPS) {
-            Some(data) => match msgs::parse_u16_list(data) {
-                Ok(v) => Some(v),
-                Err(err) => return Err(self.fail(AlertDescription::DecodeError, err)),
-            },
-            None => None,
-        };
-        if let Some(data) = find_ext(&ch.extensions, EXT_SERVER_NAME) {
-            match msgs::parse_sni(data) {
-                Ok(name) => self.sni = name,
-                Err(err) => return Err(self.fail(AlertDescription::IllegalParameter, err)),
+            msgs::validate_psk_offer(data).map_err(|err| self.fail_parse(err))?;
+        }
+        if let Some(data) = find_ext(&ch.extensions, EXT_EARLY_DATA) {
+            if psk.is_none() || !data.is_empty() {
+                return Err(self.fail_parse(Error::PeerMisbehaved("invalid early_data offer")));
             }
         }
+        let Some(shares) = find_ext(&ch.extensions, EXT_KEY_SHARE) else {
+            return Err(self.fail(
+                AlertDescription::MissingExtension,
+                Error::PeerIncompatible("missing key_share"),
+            ));
+        };
+        let Some(offered_groups) = find_ext(&ch.extensions, EXT_SUPPORTED_GROUPS) else {
+            return Err(self.fail(
+                AlertDescription::MissingExtension,
+                Error::PeerMisbehaved("missing supported_groups"),
+            ));
+        };
+        let offered_groups =
+            msgs::parse_u16_list(offered_groups).map_err(|err| self.fail_parse(err))?;
+        let shares =
+            msgs::parse_key_shares(shares, &offered_groups).map_err(|err| self.fail_parse(err))?;
+        if let Some(data) = find_ext(&ch.extensions, EXT_SERVER_NAME) {
+            self.sni = msgs::parse_sni(data).map_err(|err| self.fail_parse(err))?;
+        }
         if let Some(data) = find_ext(&ch.extensions, EXT_RECORD_SIZE_LIMIT) {
-            if let Err(err) = self.note_record_limit(data) {
-                return Err(self.fail(AlertDescription::IllegalParameter, err));
-            }
+            self.note_record_limit(data)
+                .map_err(|err| self.fail_parse(err))?;
         }
         let suite = match self.select_suite(&ch.cipher_suites) {
             Ok(suite) => suite,
             Err(err) => return Err(self.fail(AlertDescription::HandshakeFailure, err)),
         };
-        let (group, share) = match self.select_group(&shares, offered_groups.as_deref()) {
+        let (group, share) = match self.select_group(&shares) {
             Ok(v) => v,
             Err(err) => return Err(self.fail(AlertDescription::HandshakeFailure, err)),
         };
-        let (server_share, shared) = match crypto::respond(group, &share) {
+        let (server_share, shared) = match crypto::respond(group, share) {
             Ok(v) => v,
             Err(err) => {
                 let alert = match err {
@@ -646,6 +800,7 @@ impl Core {
         if let Err(err) = self.install_handshake_keys(&shared) {
             return Err(self.fail(AlertDescription::InternalError, err));
         }
+        drop(shared);
 
         let mut ee_parts = Vec::new();
         if self.sni.is_some() {
@@ -689,14 +844,9 @@ impl Core {
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
         self.transcript.extend_from_slice(&cv);
-        let server_hs = self.ks.as_ref().unwrap().server_hs.clone();
         let finished_hash = self.hash_transcript();
-        let verify_data = match self
-            .ks
-            .as_ref()
-            .unwrap()
-            .finished_verify_data(&server_hs, &finished_hash)
-        {
+        let ks = self.ks.as_ref().unwrap();
+        let verify_data = match ks.finished_verify_data(&ks.server_hs, &finished_hash) {
             Ok(v) => v,
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
@@ -716,7 +866,9 @@ impl Core {
         if let Err(err) = self.seal_records(CONTENT_HANDSHAKE, &flight) {
             return Err(self.fail(AlertDescription::InternalError, err));
         }
-        let app = match self.ks.as_mut().unwrap().derive_application(&app_hash) {
+        let ks = self.ks.as_mut().unwrap();
+        ks.server_hs.zeroize();
+        let app = match ks.derive_application(&app_hash) {
             Ok(app) => app,
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
@@ -724,17 +876,18 @@ impl Core {
             Ok(key) => Some(key),
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
-        self.app = Some(app);
+        self.next_read_key = match TrafficKey::from_secret(suite, &app.client) {
+            Ok(key) => Some(key),
+            Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
+        };
+        self.exporter = Some(app.exporter);
         self.alpn = selected_alpn;
         self.state = State::ServerWaitFinished;
         Ok(())
     }
 
     fn client_server_hello(&mut self, msg: &[u8]) -> Result<()> {
-        let sh = match msgs::parse_server_hello(msg) {
-            Ok(sh) => sh,
-            Err(err) => return Err(self.fail(AlertDescription::DecodeError, err)),
-        };
+        let sh = msgs::parse_server_hello(msg).map_err(|err| self.fail_parse(err))?;
         if sh.random == msgs::HRR_RANDOM {
             return Err(self.fail(
                 AlertDescription::HandshakeFailure,
@@ -753,16 +906,12 @@ impl Core {
                 Error::PeerMisbehaved("legacy_session_id echo mismatch"),
             ));
         }
-        for ext in &sh.extensions {
-            if ext.typ != EXT_SUPPORTED_VERSIONS && ext.typ != EXT_KEY_SHARE {
-                return Err(self.fail(
-                    AlertDescription::IllegalParameter,
-                    Error::PeerMisbehaved("illegal ServerHello extension"),
-                ));
-            }
-        }
-        let version = match find_ext(&sh.extensions, EXT_SUPPORTED_VERSIONS) {
-            Some(data) if data == TLS13.to_be_bytes() => TLS13,
+        self.validate_server_extensions(
+            &sh.extensions,
+            &[EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY],
+        )?;
+        match find_ext(&sh.extensions, EXT_SUPPORTED_VERSIONS) {
+            Some(data) if data == TLS13.to_be_bytes() => (),
             Some(_) => {
                 return Err(self.fail(
                     AlertDescription::ProtocolVersion,
@@ -776,7 +925,6 @@ impl Core {
                 ));
             }
         };
-        let _ = version;
         let suite = match self
             .cipher_suites
             .iter()
@@ -815,7 +963,7 @@ impl Core {
         };
         let chosen = self.client_shares.remove(index);
         self.client_shares.clear();
-        let shared = match crypto::finish_share(chosen.secret, &server_share) {
+        let shared = match crypto::finish_share(chosen.secret, server_share) {
             Ok(s) => s,
             Err(err) => {
                 let alert = match err {
@@ -830,15 +978,31 @@ impl Core {
         if let Err(err) = self.install_handshake_keys(&shared) {
             return Err(self.fail(AlertDescription::InternalError, err));
         }
+        drop(shared);
         self.state = State::ClientWaitEe;
         Ok(())
     }
 
     fn client_ee(&mut self, msg: &[u8]) -> Result<()> {
-        let exts = match msgs::parse_extensions(&msg[4..]) {
-            Ok(v) => v,
-            Err(err) => return Err(self.fail(AlertDescription::DecodeError, err)),
-        };
+        let exts = msgs::parse_extensions(&msg[4..]).map_err(|err| self.fail_parse(err))?;
+        self.validate_server_extensions(
+            &exts,
+            &[
+                EXT_SERVER_NAME,
+                EXT_SUPPORTED_GROUPS,
+                EXT_ALPN,
+                EXT_RECORD_SIZE_LIMIT,
+                EXT_EARLY_DATA,
+            ],
+        )?;
+        if let Some(data) = find_ext(&exts, EXT_SERVER_NAME) {
+            if !data.is_empty() {
+                return Err(self.fail_parse(Error::Decode("nonempty server_name acknowledgement")));
+            }
+        }
+        if let Some(data) = find_ext(&exts, EXT_SUPPORTED_GROUPS) {
+            msgs::parse_u16_list(data).map_err(|err| self.fail_parse(err))?;
+        }
         if let Some(data) = find_ext(&exts, EXT_ALPN) {
             let protos = match msgs::parse_alpn(data) {
                 Ok(v) => v,
@@ -852,29 +1016,39 @@ impl Core {
             }
             self.alpn = Some(protos.into_iter().next().unwrap());
         }
-        if let Some(data) = find_ext(&exts, EXT_RECORD_SIZE_LIMIT) {
-            if let Err(err) = self.note_record_limit(data) {
-                return Err(self.fail(AlertDescription::IllegalParameter, err));
-            }
-        }
         self.state = State::ClientWaitCert;
         Ok(())
     }
 
-    fn client_certificate(&mut self, msg: &[u8]) -> Result<()> {
-        let ders = match msgs::parse_certificate(msg) {
-            Ok(v) => v,
-            Err(err) => {
-                let alert = if matches!(err, Error::NoCertificatesPresented) {
-                    AlertDescription::CertificateUnknown
-                } else {
-                    AlertDescription::DecodeError
-                };
-                return Err(self.fail(alert, err));
+    fn validate_server_extensions(
+        &mut self,
+        exts: &[msgs::Extension<'_>],
+        allowed: &[u16],
+    ) -> Result<()> {
+        for ext in exts {
+            if !allowed.contains(&ext.typ) && msgs::is_known_tls13_extension(ext.typ) {
+                return Err(self.fail(
+                    AlertDescription::IllegalParameter,
+                    Error::PeerMisbehaved("extension forbidden in this server message"),
+                ));
             }
-        };
-        let certs: Vec<CertificateDer<'static>> =
-            ders.into_iter().map(CertificateDer::from).collect();
+            if !allowed.contains(&ext.typ) || !self.offered_extensions.contains(&ext.typ) {
+                return Err(self.fail(
+                    AlertDescription::UnsupportedExtension,
+                    Error::PeerMisbehaved("server extension was not offered"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn client_certificate(&mut self, msg: &[u8]) -> Result<()> {
+        let entries = msgs::parse_certificate(msg).map_err(|err| self.fail_parse(err))?;
+        let mut certs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            self.validate_server_extensions(&entry.extensions, &[EXT_STATUS_REQUEST, EXT_SCT])?;
+            certs.push(CertificateDer::from(entry.der.to_vec()));
+        }
         let name = self
             .server_name
             .clone()
@@ -891,7 +1065,7 @@ impl Core {
             };
             return Err(self.fail(alert, err));
         }
-        self.peer_certs = Some(certs);
+        self.pending_peer_certs = Some(certs);
         self.state = State::ClientWaitCv;
         Ok(())
     }
@@ -907,15 +1081,7 @@ impl Core {
             Ok(v) => v,
             Err(err) => return Err(self.fail(AlertDescription::DecodeError, err)),
         };
-        const OFFERED: [u16; 6] = [
-            SIG_ECDSA_P256_SHA256,
-            SIG_ECDSA_P384_SHA384,
-            SIG_RSA_PSS_SHA256,
-            SIG_RSA_PSS_SHA384,
-            SIG_RSA_PSS_SHA512,
-            SIG_ED25519,
-        ];
-        if !OFFERED.contains(&scheme) {
+        if !CERT_VERIFY_SCHEMES.contains(&scheme) {
             return Err(self.fail(
                 AlertDescription::IllegalParameter,
                 Error::PeerIncompatible("CertificateVerify scheme was not offered"),
@@ -923,10 +1089,11 @@ impl Core {
         }
         let suite = self.suite.unwrap();
         let signed = cert_verify_message(suite.hash, &self.transcript, true);
-        let cert = &self.peer_certs.as_ref().unwrap()[0];
+        let cert = &self.pending_peer_certs.as_ref().unwrap()[0];
         if let Err(err) = crate::verify::verify_cert_signature(cert, scheme, &signed, &sig) {
             return Err(self.fail(AlertDescription::DecryptError, err));
         }
+        self.peer_certs = self.pending_peer_certs.take();
         self.transcript.extend_from_slice(msg);
         self.state = State::ClientWaitFinished;
         Ok(())
@@ -949,16 +1116,12 @@ impl Core {
         };
         let suite = self.suite.unwrap();
         let transcript_hash = suite.hash.hash(&self.transcript);
+        let ks = self.ks.as_ref().unwrap();
         let base = match self.role {
-            Role::Client => self.ks.as_ref().unwrap().server_hs.clone(),
-            Role::Server => self.ks.as_ref().unwrap().client_hs.clone(),
+            Role::Client => &ks.server_hs,
+            Role::Server => &ks.client_hs,
         };
-        let expect = match self
-            .ks
-            .as_ref()
-            .unwrap()
-            .finished_verify_data(&base, &transcript_hash)
-        {
+        let expect = match ks.finished_verify_data(base, &transcript_hash) {
             Ok(v) => v,
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
@@ -990,6 +1153,7 @@ impl Core {
             Ok(m) => m,
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
+        self.queue_ccs();
         if let Err(err) = self.seal_records(CONTENT_HANDSHAKE, &fin) {
             return Err(self.fail(AlertDescription::InternalError, err));
         }
@@ -1004,40 +1168,33 @@ impl Core {
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
         self.read_key = match TrafficKey::from_secret(suite, &app.server) {
-            Ok(k) => Some(k),
+            Ok(k) => Some((Protection::Application, k)),
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
         self.write_key = match TrafficKey::from_secret(suite, &app.client) {
             Ok(k) => Some(k),
             Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
         };
-        self.app = Some(app);
-        self.state = State::Connected;
-        if let Err(err) = self.flush_pending() {
-            return Err(self.fail(AlertDescription::InternalError, err));
-        }
-        Ok(())
+        self.exporter = Some(app.exporter);
+        self.finish_handshake()
     }
 
     fn server_complete(&mut self) -> Result<()> {
-        let suite = self.suite.unwrap();
-        let client_secret = match self.app.as_ref() {
-            Some(app) => app.client.clone(),
-            None => {
-                return Err(self.fail(
-                    AlertDescription::InternalError,
-                    Error::General("missing application secrets".into()),
-                ));
-            }
-        };
-        self.read_key = match TrafficKey::from_secret(suite, &client_secret) {
-            Ok(k) => Some(k),
-            Err(err) => return Err(self.fail(AlertDescription::InternalError, err)),
-        };
-        self.state = State::Connected;
+        let key = self
+            .next_read_key
+            .take()
+            .expect("application read key derived");
+        self.read_key = Some((Protection::Application, key));
+        self.finish_handshake()
+    }
+
+    fn finish_handshake(&mut self) -> Result<()> {
+        self.ks = None;
         if let Err(err) = self.flush_pending() {
             return Err(self.fail(AlertDescription::InternalError, err));
         }
+        self.state = State::Connected;
+        self.handshake_complete = true;
         Ok(())
     }
 
@@ -1070,29 +1227,18 @@ impl Core {
         found.ok_or(Error::PeerIncompatible("no cipher suite in common"))
     }
 
-    fn select_group(
-        &self,
-        shares: &[(u16, Vec<u8>)],
-        offered_groups: Option<&[u16]>,
-    ) -> Result<(NamedGroup, Vec<u8>)> {
-        let allowed = |group: u16| {
-            offered_groups
-                .map(|list| list.contains(&group))
-                .unwrap_or(true)
-        };
+    fn select_group<'a>(&self, shares: &[(u16, &'a [u8])]) -> Result<(NamedGroup, &'a [u8])> {
+        // The local list contains at most the four supported groups.
         if self.ignore_client_order {
             for group in &self.groups {
-                if !allowed(group.as_u16()) {
-                    continue;
-                }
                 if let Some((_, share)) = shares.iter().find(|(id, _)| *id == group.as_u16()) {
-                    return Ok((*group, share.clone()));
+                    return Ok((*group, share));
                 }
             }
         } else {
             for (id, share) in shares {
-                if allowed(*id) && self.groups.iter().any(|group| group.as_u16() == *id) {
-                    return Ok((NamedGroup(*id), share.clone()));
+                if self.groups.contains(&NamedGroup(*id)) {
+                    return Ok((NamedGroup(*id), share));
                 }
             }
         }
@@ -1113,57 +1259,51 @@ impl Core {
         if let Some(err) = &self.failed {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.clone()));
         }
-        if self.alert_sent {
+        if self.write_closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "alert already sent",
+                "TLS write side has closed",
             ));
         }
         if data.is_empty() {
             return Ok(0);
         }
-        if self.state != State::Connected {
+        if !self.handshake_complete {
             let room = self.buffer_limit.saturating_sub(self.pending_app.len());
-            if room == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "handshake plaintext buffer is full",
-                ));
-            }
             let n = data.len().min(room);
             self.pending_app.extend_from_slice(&data[..n]);
             return Ok(n);
         }
-        let cap = self.buffer_limit.max(64 * 1024);
-        if self.outgoing.len() >= cap {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "TLS output buffer is full",
-            ));
-        }
-        let mut accepted = 0;
-        while accepted < data.len() && self.outgoing.len() < cap {
-            let n = (data.len() - accepted).min(self.max_fragment());
-            self.seal_records(CONTENT_APP, &data[accepted..accepted + n])
-                .map_err(io::Error::from)?;
-            accepted += n;
-        }
-        Ok(accepted)
+        // Apply the remaining TLS queue allowance to plaintext, as rustls does.
+        // Record headers, inner content types, and tags add to the wire size.
+        let n = data
+            .len()
+            .min(self.buffer_limit.saturating_sub(self.outgoing.len()));
+        self.seal_records(CONTENT_APP, &data[..n])
+            .map_err(|err| io::Error::from(self.fail(AlertDescription::InternalError, err)))?;
+        Ok(n)
     }
 
     fn send_close_notify(&mut self) {
-        if self.alert_sent || self.failed.is_some() {
+        if self.write_closed {
             return;
         }
-        self.send_alert(AlertDescription::CloseNotify);
+        if let Err(err) = self.send_alert(AlertDescription::CloseNotify) {
+            self.terminate(err);
+        } else if !self.handshake_complete {
+            self.terminate(Error::HandshakeNotComplete);
+        }
     }
 
     fn complete_io<T: Read + Write>(&mut self, io: &mut T) -> io::Result<(usize, usize)> {
-        let until_handshaked = self.is_handshaking();
-        let mut eof = false;
         let mut read = 0;
         let mut written = 0;
+        if self.failed.is_some() || self.incoming_pos < self.incoming.len() {
+            self.process_io_packets(io)?;
+        }
         loop {
+            let handshaking = self.is_handshaking();
+            let mut blocked_write = None;
             while self.wants_write() {
                 match self.write_tls(io) {
                     Ok(0) => {
@@ -1172,58 +1312,111 @@ impl Core {
                             "write_tls wrote zero bytes",
                         ));
                     }
-                    Ok(n) => written += n,
+                    Ok(n) => {
+                        written += n;
+                        self.transport_needs_flush = true;
+                    }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        if read == 0 && written == 0 {
-                            return Err(err);
-                        }
-                        return Ok((read, written));
+                        blocked_write = Some(err);
+                        break;
                     }
                     Err(err) => return Err(err),
                 }
             }
-            if !until_handshaked {
-                return Ok((read, written));
-            }
-            if !self.wants_read() {
-                return Ok((read, written));
-            }
-            match self.read_tls(io) {
-                Ok(0) => eof = true,
-                Ok(n) => read += n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if read == 0 && written == 0 {
-                        return Err(err);
-                    }
-                    return Ok((read, written));
-                }
-                Err(err) => return Err(err),
-            }
-            if let Err(err) = self.process_new_packets() {
-                let _ = self.write_tls(io);
-                return Err(io::Error::new(io::ErrorKind::InvalidData, err));
-            }
-            if until_handshaked && !self.is_handshaking() {
-                while self.wants_write() {
-                    match self.write_tls(io) {
-                        Ok(0) => break,
-                        Ok(n) => written += n,
+            let flushed_output = self.transport_needs_flush;
+            if flushed_output {
+                loop {
+                    match io.flush() {
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        result => result?,
+                    }
+                    break;
+                }
+                self.transport_needs_flush = false;
+            }
+            if !handshaking && flushed_output {
+                return Ok((read, written));
+            }
+
+            let mut blocked_read = None;
+            let wants_read = self.wants_read();
+            if wants_read {
+                loop {
+                    match self.read_tls(io) {
+                        Ok(n) => read += n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            blocked_read = Some(err)
+                        }
                         Err(err) => return Err(err),
                     }
+                    break;
+                }
+                self.process_io_packets(io)?;
+            }
+            if self.is_handshaking() && self.transport_eof {
+                self.terminate(Error::HandshakeNotComplete);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "transport closed before TLS handshake completion",
+                ));
+            }
+            if let Some(err) = blocked_write.take_if(|_| !wants_read) {
+                return if written == 0 {
+                    Err(err)
+                } else {
+                    Ok((read, written))
+                };
+            }
+            if let Some(err) = blocked_read.take_if(|_| !self.wants_write()) {
+                return if read == 0 {
+                    Err(err)
+                } else {
+                    Ok((read, written))
+                };
+            }
+            if handshaking && !self.is_handshaking() && self.wants_write() {
+                continue;
+            }
+            if let (Some(err), Some(_)) = (blocked_write, blocked_read) {
+                if read == 0 && written == 0 {
+                    return Err(err);
                 }
                 return Ok((read, written));
             }
-            if eof {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "eof before the TLS handshake completed",
-                ));
+            if !handshaking || !self.is_handshaking() {
+                return Ok((read, written));
             }
         }
+    }
+
+    fn process_io_packets<T: Write>(&mut self, io: &mut T) -> io::Result<()> {
+        if let Err(err) = self.process_new_packets() {
+            let _ = self.write_tls(io);
+            let _ = io.flush();
+            let kind = if self.transport_eof && matches!(err, Error::HandshakeNotComplete) {
+                io::ErrorKind::UnexpectedEof
+            } else {
+                io::ErrorKind::InvalidData
+            };
+            return Err(io::Error::new(kind, err));
+        }
+        Ok(())
+    }
+
+    fn complete_prior_io<T: Read + Write>(&mut self, io: &mut T) -> io::Result<()> {
+        while self.is_handshaking()
+            || self.wants_write()
+            || self.transport_needs_flush
+            || self.failed.is_some()
+        {
+            let (read, written) = self.complete_io(io)?;
+            if read == 0 && written == 0 && (self.is_handshaking() || self.wants_write()) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
+        Ok(())
     }
 
     fn is_handshaking(&self) -> bool {
@@ -1231,7 +1424,11 @@ impl Core {
     }
 
     fn wants_read(&self) -> bool {
-        self.failed.is_none() && !self.peer_closed && self.plaintext.is_empty()
+        self.failed.is_none()
+            && !self.read_closed
+            && !self.transport_eof
+            && self.plaintext.is_empty()
+            && (self.handshake_complete || (!self.wants_write() && !self.transport_needs_flush))
     }
 
     fn wants_write(&self) -> bool {
@@ -1244,15 +1441,14 @@ impl Core {
         label: &[u8],
         context: Option<&[u8]>,
     ) -> Result<()> {
-        if self.is_handshaking() {
+        if !self.handshake_complete {
             return Err(Error::HandshakeNotComplete);
         }
         let suite = self.suite.ok_or(Error::HandshakeNotComplete)?;
         let secret = self
-            .app
+            .exporter
             .as_ref()
             .ok_or(Error::HandshakeNotComplete)?
-            .exporter
             .as_slice();
         crypto::export_keying_material(suite.hash, secret, label, context, out)
     }
@@ -1306,20 +1502,27 @@ impl ServerConnection {
                 suite: None,
                 group: None,
                 ks: None,
-                app: None,
+                exporter: None,
                 read_key: None,
+                next_read_key: None,
                 write_key: None,
                 incoming: Vec::new(),
                 incoming_pos: 0,
                 outgoing: VecDeque::new(),
                 plaintext: VecDeque::new(),
                 hs_buf: Vec::new(),
-                pending_app: Vec::new(),
+                hs_protection: None,
+                pending_app: Zeroizing::default(),
+                pending_peer_certs: None,
                 peer_certs: None,
                 alpn: None,
                 sni: None,
-                peer_closed: false,
-                alert_sent: false,
+                read_closed: false,
+                write_closed: false,
+                transport_eof: false,
+                transport_needs_flush: false,
+                handshake_complete: false,
+                received_ccs: 0,
                 failed: None,
                 buffer_limit: 64 * 1024,
                 max_fragment_cfg: config.max_fragment_size,
@@ -1335,6 +1538,7 @@ impl ServerConnection {
                 server_name: None,
                 enable_sni: false,
                 client_shares: Vec::new(),
+                offered_extensions: Vec::new(),
                 session_id: Vec::new(),
             },
         })
@@ -1360,20 +1564,27 @@ impl ClientConnection {
             suite: None,
             group: None,
             ks: None,
-            app: None,
+            exporter: None,
             read_key: None,
+            next_read_key: None,
             write_key: None,
             incoming: Vec::new(),
             incoming_pos: 0,
             outgoing: VecDeque::new(),
             plaintext: VecDeque::new(),
             hs_buf: Vec::new(),
-            pending_app: Vec::new(),
+            hs_protection: None,
+            pending_app: Zeroizing::default(),
+            pending_peer_certs: None,
             peer_certs: None,
             alpn: None,
             sni: None,
-            peer_closed: false,
-            alert_sent: false,
+            read_closed: false,
+            write_closed: false,
+            transport_eof: false,
+            transport_needs_flush: false,
+            handshake_complete: false,
+            received_ccs: 0,
             failed: None,
             buffer_limit: 64 * 1024,
             max_fragment_cfg: config.max_fragment_size,
@@ -1389,6 +1600,7 @@ impl ClientConnection {
             server_name: Some(name),
             enable_sni: config.enable_sni,
             client_shares: Vec::new(),
+            offered_extensions: Vec::new(),
             session_id: Vec::new(),
         };
         queue_client_hello(&mut core)?;
@@ -1417,34 +1629,40 @@ fn queue_client_hello(core: &mut Core) -> Result<()> {
     }
     core.client_shares = shares;
     let mut extensions = Vec::new();
+    let mut offer = |typ, data: &[u8]| -> Result<()> {
+        extensions.push(msgs::ext(typ, data)?);
+        core.offered_extensions.push(typ);
+        Ok(())
+    };
     if core.enable_sni {
         if let Some(ServerName::DnsName(dns)) = &core.server_name {
+            let dns = dns.as_ref();
+            let hostname = dns.strip_suffix('.').unwrap_or(dns);
+            msgs::validate_sni_dns(hostname)?;
             let mut name = Vec::new();
             name.push(0);
-            codec::put_vec16(&mut name, dns.as_ref().as_bytes())?;
+            codec::put_vec16(&mut name, hostname.as_bytes())?;
             let mut list = Vec::new();
             codec::put_vec16(&mut list, &name)?;
-            extensions.push(msgs::ext(EXT_SERVER_NAME, &list)?);
+            offer(EXT_SERVER_NAME, &list)?;
         }
     }
     let mut groups = Vec::new();
     codec::put_vec16(&mut groups, &group_entries)?;
-    extensions.push(msgs::ext(EXT_SUPPORTED_GROUPS, &groups)?);
-    let schemes = [
-        SIG_ECDSA_P256_SHA256,
-        SIG_ECDSA_P384_SHA384,
-        SIG_RSA_PSS_SHA256,
-        SIG_RSA_PSS_SHA384,
-        SIG_RSA_PSS_SHA512,
-        SIG_ED25519,
-    ];
+    offer(EXT_SUPPORTED_GROUPS, &groups)?;
     let mut scheme_bytes = Vec::new();
-    for scheme in schemes {
+    for scheme in CERT_VERIFY_SCHEMES {
         codec::put_u16(&mut scheme_bytes, scheme);
     }
     let mut sigs = Vec::new();
     codec::put_vec16(&mut sigs, &scheme_bytes)?;
-    extensions.push(msgs::ext(EXT_SIGNATURE_ALGORITHMS, &sigs)?);
+    offer(EXT_SIGNATURE_ALGORITHMS, &sigs)?;
+    for scheme in ADDITIONAL_CERT_SCHEMES {
+        codec::put_u16(&mut scheme_bytes, scheme);
+    }
+    sigs.clear();
+    codec::put_vec16(&mut sigs, &scheme_bytes)?;
+    offer(EXT_SIGNATURE_ALGORITHMS_CERT, &sigs)?;
     if !core.alpn_protocols.is_empty() {
         let mut protos = Vec::new();
         for proto in &core.alpn_protocols {
@@ -1452,14 +1670,14 @@ fn queue_client_hello(core: &mut Core) -> Result<()> {
         }
         let mut body = Vec::new();
         codec::put_vec16(&mut body, &protos)?;
-        extensions.push(msgs::ext(EXT_ALPN, &body)?);
+        offer(EXT_ALPN, &body)?;
     }
     let mut versions = vec![2];
     versions.extend_from_slice(&TLS13.to_be_bytes());
-    extensions.push(msgs::ext(EXT_SUPPORTED_VERSIONS, &versions)?);
+    offer(EXT_SUPPORTED_VERSIONS, &versions)?;
     let mut key_share = Vec::new();
     codec::put_vec16(&mut key_share, &share_entries)?;
-    extensions.push(msgs::ext(EXT_KEY_SHARE, &key_share)?);
+    offer(EXT_KEY_SHARE, &key_share)?;
     let suites: Vec<u16> = core
         .cipher_suites
         .iter()
@@ -1468,7 +1686,6 @@ fn queue_client_hello(core: &mut Core) -> Result<()> {
     let hello = msgs::build_client_hello(&random, &session_id, &suites, &extensions)?;
     core.transcript.extend_from_slice(&hello);
     core.queue_plaintext(CONTENT_HANDSHAKE, &hello);
-    core.queue_ccs();
     core.state = State::ClientWaitServerHello;
     Ok(())
 }
@@ -1491,6 +1708,8 @@ macro_rules! connection_impl {
             pub fn reader(&mut self) -> Reader<'_> {
                 Reader {
                     plaintext: &mut self.core.plaintext,
+                    read_closed: self.core.read_closed,
+                    transport_eof: self.core.transport_eof,
                 }
             }
 
@@ -1533,7 +1752,7 @@ macro_rules! connection_impl {
             }
 
             pub fn handshake_kind(&self) -> Option<HandshakeKind> {
-                self.core.suite.map(|_| HandshakeKind::Full)
+                self.core.handshake_complete.then_some(HandshakeKind::Full)
             }
 
             pub fn send_close_notify(&mut self) {
@@ -1547,8 +1766,11 @@ macro_rules! connection_impl {
                 self.core.complete_io(io)
             }
 
+            /// Limits outbound application buffering. `None` removes this limit.
+            /// Handshake and alert records and per-record encryption overhead
+            /// can add to the queued wire size.
             pub fn set_buffer_limit(&mut self, limit: Option<usize>) {
-                self.core.buffer_limit = limit.unwrap_or(usize::MAX / 4);
+                self.core.buffer_limit = limit.unwrap_or(usize::MAX);
             }
 
             pub fn tls13_tickets_received(&self) -> u32 {
@@ -1573,13 +1795,9 @@ connection_impl!(ServerConnection);
 connection_impl!(ClientConnection);
 
 pub(crate) trait ConnIo {
-    fn read_tls(&mut self, rd: &mut dyn Read) -> io::Result<usize>;
-    fn write_tls(&mut self, wr: &mut dyn Write) -> io::Result<usize>;
-    fn process_new_packets(&mut self) -> Result<IoState>;
+    fn complete_io<T: Read + Write>(&mut self, io: &mut T) -> io::Result<(usize, usize)>;
+    fn complete_prior_io<T: Read + Write>(&mut self, io: &mut T) -> io::Result<()>;
     fn wants_read(&self) -> bool;
-    fn wants_write(&self) -> bool;
-    fn is_handshaking(&self) -> bool;
-    fn peer_closed(&self) -> bool;
     fn plaintext_len(&self) -> usize;
     fn read_plaintext(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn write_plaintext(&mut self, buf: &[u8]) -> io::Result<usize>;
@@ -1588,26 +1806,14 @@ pub(crate) trait ConnIo {
 macro_rules! con_io {
     ($ty:ty) => {
         impl ConnIo for $ty {
-            fn read_tls(&mut self, rd: &mut dyn Read) -> io::Result<usize> {
-                self.core.read_tls(rd)
+            fn complete_io<T: Read + Write>(&mut self, io: &mut T) -> io::Result<(usize, usize)> {
+                self.core.complete_io(io)
             }
-            fn write_tls(&mut self, wr: &mut dyn Write) -> io::Result<usize> {
-                self.core.write_tls(wr)
-            }
-            fn process_new_packets(&mut self) -> Result<IoState> {
-                self.core.process_new_packets()
+            fn complete_prior_io<T: Read + Write>(&mut self, io: &mut T) -> io::Result<()> {
+                self.core.complete_prior_io(io)
             }
             fn wants_read(&self) -> bool {
                 self.core.wants_read()
-            }
-            fn wants_write(&self) -> bool {
-                self.core.wants_write()
-            }
-            fn is_handshaking(&self) -> bool {
-                self.core.is_handshaking()
-            }
-            fn peer_closed(&self) -> bool {
-                self.core.peer_closed
             }
             fn plaintext_len(&self) -> usize {
                 self.core.plaintext.len()
@@ -1624,3 +1830,6 @@ macro_rules! con_io {
 
 con_io!(ServerConnection);
 con_io!(ClientConnection);
+
+#[cfg(test)]
+mod tests;
