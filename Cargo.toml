@@ -11,7 +11,7 @@ keywords = ["tls", "tls13", "rustls", "cryptography"]
 categories = ["cryptography", "network-programming"]
 
 [dependencies]
-qum = "0.9"
+qum = "0.10"
 ring = "0.17"
 rustls-pki-types = "1.12"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }

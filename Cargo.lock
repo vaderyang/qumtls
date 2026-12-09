@@ -60,9 +60,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "qum"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca020b6763ca68400e06c0b6026c881c93f6c3cf910dc726bda7d4827f7da8a6"
+checksum = "ff9afcc13dc5fd407c9d00ab78c73efdb1d00c0c7c010a6135bba82106ad84fa"
 dependencies = [
  "getrandom 0.4.3",
  "zeroize",

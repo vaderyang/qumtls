@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Rename the crate from `qum_rustls` to `qumtls`. Use `qumtls::` for imports and `QUMTLS_TRACE` to enable handshake tracing.
+- Depend on `qum` 0.10 for ML-KEM-768.
 - Require authenticated closure after the handshake and preserve separate read and write closure. Reject records that cross handshake protection levels, violate size limits, or interleave a partial handshake message.
 - Match rustls 0.23 reader EOF and backpressure semantics and preserve accepted write counts across transport errors. Flush handshake flights and drive reads on established connections.
 - Require successful Finished verification before exporting key material, expose peer certificates after CertificateVerify, and release spent traffic secrets. Enforce a `2^24`-record cap for AES-GCM traffic keys and reject empty exporter labels.
