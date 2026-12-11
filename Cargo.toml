@@ -9,6 +9,7 @@ description = "Browser-compatible TLS 1.3 with a rustls-shaped API"
 readme = "README.md"
 keywords = ["tls", "tls13", "rustls", "cryptography"]
 categories = ["cryptography", "network-programming"]
+exclude = ["/fuzz"]
 
 [dependencies]
 qum = "0.10"
@@ -20,3 +21,6 @@ zeroize = "1"
 
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

@@ -18,6 +18,9 @@ mod conn;
 mod crypto;
 mod der;
 mod error;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing;
 mod msgs;
 mod stream;
 mod verify;

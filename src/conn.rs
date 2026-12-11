@@ -1831,5 +1831,45 @@ macro_rules! con_io {
 con_io!(ServerConnection);
 con_io!(ClientConnection);
 
+#[cfg(fuzzing)]
+impl Core {
+    /// Process handshake content as `handle_record` does after removing
+    /// record protection at the current read level.
+    fn fuzz_handshake_fragment(&mut self, fragment: &[u8]) -> Result<IoState> {
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        if self.read_closed {
+            return Ok(self.io_state());
+        }
+        if fragment.len() > MAX_PLAINTEXT {
+            return Err(self.fail(
+                AlertDescription::RecordOverflow,
+                Error::PeerMisbehaved("inner plaintext too large"),
+            ));
+        }
+        let protection = self
+            .read_key
+            .as_ref()
+            .map_or(Protection::Plaintext, |(level, _)| *level);
+        self.dispatch_content(protection, CONTENT_HANDSHAKE, fragment)?;
+        Ok(self.io_state())
+    }
+}
+
+#[cfg(fuzzing)]
+impl ClientConnection {
+    pub(crate) fn fuzz_handshake_fragment(&mut self, fragment: &[u8]) -> Result<IoState> {
+        self.core.fuzz_handshake_fragment(fragment)
+    }
+}
+
+#[cfg(fuzzing)]
+impl ServerConnection {
+    pub(crate) fn fuzz_transcript(&self) -> &[u8] {
+        &self.core.transcript
+    }
+}
+
 #[cfg(test)]
 mod tests;
