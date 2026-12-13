@@ -1,0 +1,4 @@
+# Match cargo-fuzz when building the targets or the seed generator with plain
+# Cargo. The harnesses use the `qumtls::fuzzing` entry points.
+[build]
+rustflags = ["--cfg", "fuzzing"]
