@@ -11,15 +11,14 @@ The adversary considered here can read, insert, drop, replay, and modify network
 ## Limits that matter
 
 - TLS 1.2 is refused rather than negotiated. There is no downgrade path inside this crate.
-- 0-RTT is not implemented, so there is no early-data replay surface and also no 0-RTT.
-- Session tickets are ignored. Resumption is not implemented.
+- Every connection performs a full handshake. The client validates and counts session tickets and discards their contents. Session resumption and 0-RTT are unavailable.
 - Client certificates are not implemented.
 - Path validation covers name, time, chain signatures, serverAuth EKU and signing KeyUsage. Revocation and Certificate Transparency are outside this verification.
 - HelloRetryRequest is not implemented. A client must send a key share this server supports.
-- KeyUpdate is rejected. The connection fails at the per-key AES-GCM record limit of `2^24`.
+- A peer `KeyUpdate` is fatal. An AES-GCM connection closes if a read or write would exceed `2^24` records under one directional traffic key.
 - Record padding is accepted. Outgoing records are not padded for traffic analysis.
 - `QUMTLS_TRACE=1` prints handshake progress to stderr. It does not print traffic keys.
 
 ## Reporting
 
-This crate is unpublished (`publish = false`). Report problems to the repository owner with a handshake transcript and the peer implementation, and without private keys.
+Report problems to the repository owner with a handshake transcript and the peer implementation. Omit private keys.

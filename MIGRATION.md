@@ -2,11 +2,11 @@
 
 `qumtls` follows the rustls 0.23 server and client API closely enough for a typical TLS terminator to switch crates. The API differences are listed below.
 
-For a local checkout in `../qumtls`, add this dependency to your project's `Cargo.toml`.
+Add this dependency to your project's `Cargo.toml`.
 
 ```toml
 [dependencies]
-qumtls = { path = "../qumtls" }
+qumtls = "0.1"
 ```
 
 ## A server
@@ -65,18 +65,18 @@ let mut conn = qumtls::ClientConnection::new(Arc::new(config), name)?;
 | `with_single_cert_with_ocsp` | Not implemented. OCSP is not stapled. |
 | Ed25519 server signing with the ring provider | Server keys support RSA, ECDSA P-256, and ECDSA P-384. Clients can verify Ed25519 server signatures. |
 | `with_cert_resolver` / per-SNI certificates | One chain for every connection. |
-| `with_client_cert_verifier`, `with_client_auth_cert` | Not implemented. |
+| `with_client_cert_verifier`, `with_client_auth_cert` | Client certificate authentication is unavailable. The client rejects `CertificateRequest`. |
 | `dangerous().with_custom_certificate_verifier` | Not implemented. |
 | `ClientConnection::new_with_alpn` | Set `ClientConfig::alpn_protocols` before `new`. |
-| `early_data()`, session stores, ticketers | Full handshakes only. `tls13_tickets_received` counts well-formed tickets received by clients. |
-| `refresh_traffic_keys` | A peer `KeyUpdate` is fatal. AES-GCM connections fail when another record would exceed `2^24` records under a directional key. |
+| `early_data()`, session stores, ticketers | Session resumption and 0-RTT are unavailable. Clients count well-formed tickets via `tls13_tickets_received` and discard their contents. |
+| `refresh_traffic_keys` | A peer `KeyUpdate` is fatal. AES-GCM connections close if a read or write would exceed `2^24` records under one directional traffic key. |
 | `Acceptor`, `unbuffered`, QUIC, ECH | Not implemented. |
 | `Error` variants | `#[non_exhaustive]` and smaller. Do not match rustls variants exhaustively. |
 | `log` crate | Set `QUMTLS_TRACE=1` for stderr progress. |
 
 `ClientConfig::cipher_suites` is the offer order. This crate offers AES-128-GCM first by default. The rustls 0.23 ring provider offers AES-256-GCM first. `ServerConfig::ignore_client_order` defaults to `false`, so the peer's offer order controls selection. When set to `true`, the server uses its configured order.
 
-The server requires a supported share in the first ClientHello. The default group list includes X25519MLKEM768, X25519, secp256r1, and secp384r1. A rustls 0.23 client using the default ring provider initially shares secp384r1.
+HelloRetryRequest is unavailable. The server requires a supported key share in the first ClientHello, and the client rejects HelloRetryRequest. The default group list includes X25519MLKEM768, X25519, secp256r1, and secp384r1. A rustls 0.23 client using the default ring provider initially shares secp384r1.
 
 ## I/O and configuration
 

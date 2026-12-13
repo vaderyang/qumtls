@@ -1,14 +1,27 @@
 # qumtls
 
+**To be audited soon.** Until the independent audit is complete, prefer an audited TLS implementation for production use.
+
 `qumtls` implements standard IETF TLS 1.3 (RFC 8446 / RFC 9846) with a rustls-shaped API and the X25519MLKEM768 hybrid key exchange group (RFC 10024, IANA `0x11EC`). The crate implements its own TLS engine independently of rustls and uses `qum` only for FIPS 203 ML-KEM-768.
 
 The standard TLS 1.3 record format, handshake messages, cipher suites, and HKDF key schedule let servers interoperate with browsers, curl, OpenSSL, and rustls. Server authentication uses WebPKI X.509 certificates. For the hybrid group, the crate feeds the concatenated ML-KEM-768 and X25519 shared secrets directly into the TLS 1.3 key schedule.
 
-`MIGRATION.md` lists the API differences from rustls. The implementation has no formal verification. The crate is `publish = false`.
+The implementation has no formal verification.
 
-## Run the example
+## Installation
 
-Create a local CA and a localhost certificate:
+Add `qumtls` to your `Cargo.toml`. The crate requires Rust 1.96 or later.
+
+```toml
+[dependencies]
+qumtls = "0.1"
+```
+
+## Run the examples
+
+Run these commands in a checkout of the release. [v0.1.0 source](https://github.com/vaderyang/qumtls/tree/v0.1.0)
+
+Create a local CA and a localhost certificate.
 
 ```bash
 openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 30 \
@@ -49,7 +62,7 @@ openssl s_client -connect 127.0.0.1:18443 -servername localhost \
 
 A browser on the same machine can open `https://localhost:18443` after `ca.pem` is trusted. The server accepts both `X25519MLKEM768` and X25519 shares.
 
-Toolchain: Rust 1.96.0 (`rust-toolchain.toml`).
+The checkout pins Rust 1.96.0. [Toolchain configuration](https://github.com/vaderyang/qumtls/blob/v0.1.0/rust-toolchain.toml)
 
 ```bash
 cargo test
@@ -64,7 +77,13 @@ cargo build --examples
 - SNI, ALPN, X.509 server authentication, TLS 1.3 `CertificateVerify`.
 - The usual rustls read/write shape: `read_tls`, `process_new_packets`, `write_tls`, `reader`, `writer`, `Stream`, `StreamOwned`.
 
-Not in this version: session resumption, 0-RTT, KeyUpdate, client certificates, HelloRetryRequest, OCSP, SCTs, ECH, and QUIC. A client that does not put a supported group in `key_share` cannot connect, because there is no HelloRetryRequest. Details are in `DESIGN.md`.
+## Limitations
+
+- HelloRetryRequest is unavailable. The server requires a supported key share in the first ClientHello, and the client rejects a peer's HelloRetryRequest.
+- A peer `KeyUpdate` is fatal. An AES-GCM connection closes if a read or write would exceed `2^24` records under one directional traffic key.
+- Client certificate authentication is unavailable in both roles.
+- Every connection performs a full handshake. Session resumption and 0-RTT are unavailable.
+- OCSP, SCTs, ECH, and QUIC are unavailable.
 
 ## Interoperability tests
 
@@ -82,10 +101,9 @@ Certificate checks use a private test CA with RSA and ECDSA P-256 leaves. `cargo
 
 In-memory tests also cover both directions of application data, ALPN server preference, a rejected hostname, fragmented records, and the RFC 8448 key-schedule trace.
 
-## Layout
+## Project documentation
 
-- `src/` — the crate
-- `examples/https_server.rs`, `examples/https_client.rs`
-- `DESIGN.md` — architecture and the rustls API map
-- `MIGRATION.md` — switching a rustls server or client
-- `SECURITY.md` — what is and is not claimed
+- Library source and HTTPS examples. [Source](https://github.com/vaderyang/qumtls/tree/v0.1.0/src) · [Examples](https://github.com/vaderyang/qumtls/tree/v0.1.0/examples)
+- Architecture and the rustls API map. [Design](https://github.com/vaderyang/qumtls/blob/v0.1.0/DESIGN.md)
+- Switching a rustls server or client. [Migration guide](https://github.com/vaderyang/qumtls/blob/v0.1.0/MIGRATION.md)
+- Security scope and reporting. [Security](https://github.com/vaderyang/qumtls/blob/v0.1.0/SECURITY.md)

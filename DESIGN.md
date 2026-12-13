@@ -2,7 +2,7 @@
 
 `qumtls` is a TLS 1.3 library with a rustls-shaped API. Browsers, curl, and other ordinary HTTP clients complete a standard IETF TLS 1.3 handshake with a server built on it.
 
-The crate implements its own TLS handshake engine independently of rustls. `ring` provides X25519, NIST ECDH, AES-GCM, ChaCha20-Poly1305, HKDF, HMAC, and signatures. `rustls-webpki` verifies X.509 paths. `qum` 0.9.0 provides only the raw FIPS 203 ML-KEM-768 primitives (`qum::mlkem`). The crate implements the hybrid combiner and the TLS key schedule directly.
+The crate implements its own TLS handshake engine independently of rustls. `ring` provides X25519, NIST ECDH, AES-GCM, ChaCha20-Poly1305, HKDF, HMAC, and signatures. `rustls-webpki` verifies X.509 paths. `qum` 0.10 provides the raw FIPS 203 ML-KEM-768 primitives (`qum::mlkem`). The crate implements the hybrid combiner and the TLS key schedule directly.
 
 The TLS 1.3 wire version and HKDF labels follow RFC 8446 and RFC 9846. RFC 10024 specifies the hybrid key agreement. IANA group `X25519MLKEM768` is 4588 (`0x11EC`).
 
@@ -178,7 +178,7 @@ Deliberate gaps, not present in v0.1:
 - `dangerous()` and custom certificate verifiers
 - `Acceptor`, `LazyConfig`, `unbuffered`, `KernelConnection`, QUIC, and ECH
 - `early_data`, `is_early_data_accepted`, session caches, ticketers, and resumption
-- `refresh_traffic_keys` (calling the missing method is not possible; `KeyUpdate` on the wire is fatal)
+- `refresh_traffic_keys` (a peer `KeyUpdate` is fatal)
 - `ClientConnection::new_with_alpn` (set `ClientConfig::alpn_protocols` instead)
 - `log` integration (`QUMTLS_TRACE=1` prints coarse progress to stderr)
 - FIPS mode claims
@@ -213,11 +213,11 @@ In scope:
 - SNI, ALPN, dummy CCS, record size limit (received)
 - X.509 server authentication and TLS 1.3 CertificateVerify
 - the rustls-shaped I/O API listed above
-- ignoring NewSessionTicket
+- validation and counting of `NewSessionTicket` messages
 
-Named, and deferred:
+Unsupported protocol features:
 
-- session resumption and session tickets (tickets are skipped, not stored)
+- session resumption and ticket storage
 - 0-RTT / early data
 - KeyUpdate and automatic traffic-key rotation
 - client authentication / mTLS
